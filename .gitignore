@@ -1,0 +1,21 @@
+# Python bytecode
+__pycache__/
+*.pyc
+
+# Lint/type-check caches
+.mypy_cache/
+.ruff_cache/
+.basedpyright/
+
+# Coverage
+.coverage
+
+# Golden output (check.py --golden)
+golden_budget/
+
+# Logs are not part of this repo
+*.log
+logs/
+
+# Agent permissions belong to the checkout, not the repo
+.claude/

@@ -1,0 +1,27 @@
+repos:
+  - repo: local
+    hooks:
+      - id: ruff
+        name: ruff check
+        entry: ruff check --config ruff.toml --fix
+        language: system
+        types: [python]
+        pass_filenames: true
+      - id: mypy
+        name: mypy check
+        entry: mypy --config pyproject.toml
+        language: system
+        types: [python]
+        pass_filenames: true
+      - id: basedpyright
+        name: basedpyright check
+        entry: basedpyright
+        language: system
+        types: [python]
+        pass_filenames: false
+      - id: tests
+        name: test suite
+        entry: python3 test_memory_budget.py
+        language: system
+        types: [python]
+        pass_filenames: false

@@ -1,0 +1,2497 @@
+#!/usr/bin/env python3
+"""
+test_memory_budget.py - offline unit tests for memory_budget.py.
+
+No network, no GPU, no root: every source is a temp file the test writes.
+Plain asserts, a __main__ that prints one labelled line per test, then OK.
+
+The GGUF index reader is this project's own file now: a plain import, no
+resolution. The logs this tool reads belong to wherever the llama-server
+runs; the scan-boundary equivalence test reads the logs directory, and SKIPs
+with the path it looked at when it is gone.
+
+Run:  python3 test_memory_budget.py
+"""
+
+import ast
+import io
+import json
+import os
+import re
+import struct
+import sys
+import tempfile
+import time
+import traceback
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# The logs this tool reads belong to wherever the llama-server runs, so the
+# scan-boundary equivalence test reads the directory check.py resolves:
+# $MONITOR_DIR first, else this checkout's own `logs/`.
+LOGS_DIR = os.path.join(os.environ.get("MONITOR_DIR") or HERE, "logs")
+# Importing the module under test must not write beside it: a `__pycache__` next
+# to the code being checked is what this project's read-only contract forbids,
+# so the bytecode cache stays in this process.
+sys.dont_write_bytecode = True
+import importlib.util  # noqa: E402 (must follow the dont_write_bytecode assignment)
+
+import memory_budget as gr  # noqa: E402 (must follow the dont_write_bytecode assignment)
+
+_mb_spec = importlib.util.spec_from_file_location(
+    "mb", os.path.join(HERE, "memory_budget.py"))
+assert _mb_spec is not None
+assert _mb_spec.loader is not None
+mb = importlib.util.module_from_spec(_mb_spec)
+_mb_spec.loader.exec_module(mb)
+
+
+WORK = tempfile.TemporaryDirectory(prefix="memory-budget-tests-")
+
+I8 = 24  # one byte per element, so a shape says its byte count exactly
+
+
+class Skip(Exception):
+    """A test whose source is missing; the runner prints its SKIP line."""
+
+
+def rec(msg, level="info", t=1000):
+    """One llama.cpp --log-jsonl record."""
+    return json.dumps({"type": "log", "time": t, "level": level,
+                       "msg": msg + "\n"}) + "\n"
+
+
+def make_log_lines(path, msgs, levels=None):
+    """Write JSONL records from the given msg strings."""
+    levels = levels or ["info"] * len(msgs)
+    with open(path, "w") as f:
+        for i, (m, lvl) in enumerate(zip(msgs, levels)):
+            f.write(rec(m, level=lvl, t=1000 + i))
+    return path
+
+
+def _pad_gguf(path, target_bytes):
+    """Pad a GGUF file to target_bytes by appending zeros."""
+    size = os.path.getsize(path)
+    if size < target_bytes:
+        with open(path, "ab") as f:
+            f.write(b"\x00" * (target_bytes - size))
+    return path
+
+
+def make_gguf(path, tensors=(), fields=()):
+    """Write a minimal GGUF header (metadata + tensor info, no tensor data).
+
+    `tensors` is (name, dims, ggml_type, offset); `fields` is
+    (key, value, value_type, _). Element bytes come from the shape and type
+    alone, so a stub file can claim a GiB without holding one.
+    """
+    buf = bytearray(struct.pack("<II", gr.GGUF_MAGIC, 2))
+    buf += struct.pack("<QQ", len(tensors), len(fields))
+    for key, val, dtype, _off in fields:
+        buf += struct.pack("<Q", len(key.encode())) + key.encode()
+        buf += struct.pack("<I", dtype)
+        if dtype == gr.STRING:
+            buf += struct.pack("<Q", len(val.encode())) + val.encode()
+        elif dtype == gr.UINT32:
+            buf += struct.pack("<I", val)
+    for name, dims, dtype, offset in tensors:
+        buf += struct.pack("<Q", len(name.encode())) + name.encode()
+        buf += struct.pack("<I", len(dims))
+        for d in dims:
+            buf += struct.pack("<Q", d)
+        buf += struct.pack("<I", dtype) + struct.pack("<Q", offset)
+    with open(path, "wb") as f:
+        f.write(bytes(buf))
+    return path
+
+
+def run_budget(log_path, shard_paths):
+    """Run memory_budget.py's main(), capturing stdout."""
+    out, _err, _code = run_cli(*([log_path] + list(shard_paths)))
+    return out
+
+
+def run_cli(*args):
+    """Run main() with argv set; return (stdout, stderr, exit code)."""
+    buf_out, buf_err = io.StringIO(), io.StringIO()
+    old = (sys.stdout, sys.stderr, list(sys.argv))
+    try:
+        sys.argv = ["memory_budget.py"] + list(args)
+        sys.stdout, sys.stderr = buf_out, buf_err
+        code = mb.main()
+    except SystemExit as e:
+        code = e.code if e.code is not None else 0
+    finally:
+        sys.stdout, sys.stderr, sys.argv = old
+    return buf_out.getvalue(), buf_err.getvalue(), code
+
+
+def _strip_ansi(s):
+    """Remove ANSI escape sequences from a string."""
+    import re as _re
+    return _re.sub(r"\x1b\[[0-9;]*m", "", s)
+
+
+def table_cells(output):
+    """The unified table as {name: {column: cell}}, columns read from the
+    separator's dash runs so a layout change cannot silently renumber them.
+
+    Names are stripped, so a root row and its sub rows both look up by name;
+    `is_root` says whether the row was indented.
+    """
+    output = _strip_ansi(output)
+    lines = output.splitlines()
+    head = next(i for i, ln in enumerate(lines) if ln.startswith("Category"))
+    sep = next(i for i in range(head + 1, len(lines)) if lines[i].startswith("-"))
+    spans = [(m.start(), m.end()) for m in re.finditer(r"-+", lines[sep])]
+
+    def field(ln, i):
+        a, _b = spans[i]
+        z = spans[i + 1][0] if i + 1 < len(spans) else len(ln)
+        return ln[a:z]
+
+    cols = [field(lines[head], i).strip() for i in range(len(spans))]
+    rows = {}
+    for ln in lines[sep + 1:]:
+        if ln.startswith("How to read the table:"):
+            break  # the footnote is prose, and its list items would otherwise
+            # read as rows whose names are cut at the separator's dash spans
+        if ln.startswith("-") or not ln.strip():
+            continue
+        vals = [field(ln, i) for i in range(len(spans))]
+        name = vals[0].strip()
+        rows[name] = dict(zip(cols, [v.strip() for v in vals]))
+        rows[name]["is_root"] = not ln.startswith("  ")
+    return rows
+
+
+def num(row, col):
+    """A table cell as a float, or None for a dash. A `<=` mark is read off here
+    - it is a claim about the cell, not part of its quantity - so a test that
+    cares about the mark asserts on the cell text itself.
+    """
+    v = row[col]
+    return None if v == "-" else float(v[2:] if v.startswith("<=") else v)
+
+
+def _num(val):
+    """A Row cell as a float, or None for a dash. The `<=` mark lives in
+    `max_cols`, not in the cell value, so this reads the field directly.
+    """
+    return None if val == "-" else float(val)
+
+
+def tmp(name):
+    """A path in the run's temp directory: one name per file, no two collide."""
+    return os.path.join(WORK.name, name)
+
+
+def base_facts() -> gr.Facts:
+    """A minimal facts dict for build_table: one TENSORS category, nothing else.
+
+    Written against `Facts`, the shape `gather_facts` produces and the table
+    reads: a key this fixture spells wrong is a type error in the checkers, not
+    a row that quietly prints a dash.
+    """
+    return {
+        "categories": {"Embeddings": {"count": 1, "total_bytes": 25165824,
+                                       "device_bytes": 0, "host_bytes": 0,
+                                       "disk_bytes": 0}},
+        "tensors": {"total": 25165824, "dev": 0, "host": 0, "disk": 0, "count": 1},
+        "kv_rows": [], "kv_mib": 0.0, "kv_place": None,
+        "rot_mib": 0.0,
+        "recur_mib": None, "recur_place": None,
+        "compute_rows": [],
+        "fit_compute_dev": None, "fit_compute_host": None, "fit_unread_rows": 0,
+        "nextn_mib": None, "nextn_place": None,
+        "moe": None,
+        "proj_total_mib": None, "proj_model_mib": None,
+        "proj_compute_mib": None, "proj_place": None,
+        "proj_tensors": {},
+        "draft_bytes": 0, "draft_tensors": {},
+        "lora_bytes": None, "lora_tensors": {},
+        "lora_buf": [], "lora_count": None,
+        "ssm_bytes": 0, "cublas_bytes": 0,
+        "cc": None,
+        "chosen_pass": {}, "log_facts": {},
+    }
+
+
+LOAD_PASS_MMAP = ('load_tensors: loading model tensors, this can take a while... '
+                 '(load_mode = mmap)')
+LOAD_PASS_NONE = ('load_tensors: loading model tensors, this can take a while... '
+                  '(load_mode = none)')
+MODEL_LOADED = 'srv  server_run_i: model loaded'
+
+
+def available_logs():
+    """The logs directory, and the .log names in it."""
+    names = (sorted(n for n in os.listdir(LOGS_DIR) if n.endswith(".log"))
+             if os.path.isdir(LOGS_DIR) else [])
+    return LOGS_DIR, names
+
+
+def test_cublas_row_iff_log_cc():
+    """cuBLAS Workspaces appears iff the log states a CUDA compute capability.
+
+    This log has no fit record, so the runtime block would hold one child: a
+    `RUNTIME` parent repeating every cell of its only child states no
+    memory the child does not state, so the child prints as the root row - and
+    a root row's title is CAPITALIZED, which is what marks it as having no
+    rows under it.
+    """
+    # Without cc in the log: no runtime row at all, and no llama.cpp code footnote
+    facts = base_facts()
+    facts["cc"] = None
+    facts["cublas_bytes"] = 0
+    all_rows, root_rows = mb.build_rows(facts)
+    assert not any("RUNTIME" in r.name for r in all_rows), facts
+    assert not any("cuBLAS" in r.name for r in all_rows), facts
+    out = mb.build_table(facts, no_color=True)
+    assert "(llama.cpp code)" not in out, out  # and no llama.cpp-code footnote item
+
+    # cc 12.0 in the log: the workspaces row, on its own, at 8 x 32 MiB
+    facts = base_facts()
+    facts["cc"] = 12.0
+    facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)  # 256 MiB
+    all_rows, root_rows = mb.build_rows(facts)
+    cublas = next(r for r in root_rows if "cuBLAS" in r.name)
+    assert cublas in root_rows, cublas
+    assert not any("RUNTIME" in r.name for r in all_rows), facts
+    assert _num(cublas.total) == 0.25, cublas
+    # Folded to the root row, the child's mark comes with it: 8 x 32 MiB is
+    # cuBLAS's largest possible workspace set, not a resident allocation the
+    # log measured, and the row a reader subtracts from a live nvidia-smi
+    # figure has to say that.
+    assert 2 in cublas.max_cols, cublas  # Total GiB is marked
+    assert 3 in cublas.max_cols, cublas  # VRAM GiB is marked
+    assert cublas.ram == "-", cublas  # a dash is never `<=-`
+
+    # cc 8.0 in the log: an older CUDA : ARCHS, so 8 x 4 MiB
+    facts = base_facts()
+    facts["cc"] = 8.0
+    facts["cublas_bytes"] = int(8 * 4 * 1024 * 1024)  # 32 MiB
+    all_rows, root_rows = mb.build_rows(facts)
+    cublas = next(r for r in root_rows if "cuBLAS" in r.name)
+    assert _num(cublas.total) == 0.03, cublas
+    assert 2 in cublas.max_cols, cublas
+
+
+def test_ssm_scratch_row():
+    """SSM Scratch appears when the GGUF header has ssm.state_size and friends."""
+    facts = base_facts()
+    facts["ssm_bytes"] = 1_000_000_000  # ~972 MiB, one pool per layer x 64 layers
+    facts["cc"] = 12.0
+    facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)
+    all_rows, root_rows = mb.build_rows(facts)
+    ssm = next(r for r in all_rows if r.name.strip() == "SSM Scratch")
+    assert 900 < _num(ssm.total) * 1024 < 1100, ssm  # ~972 MiB  # type: ignore[operator]
+    # two scratch items and no fit record: the parent prints over them, naming
+    # neither a source nor a fit figure
+    runtime = next(r for r in root_rows if r.name == "RUNTIME")
+    assert runtime.source == "", runtime
+    assert ssm not in root_rows and ssm.source == "GGUF + llama.cpp code", ssm
+    # Both scratch rows are static maxima - one pool sized per layer, and the
+    # 8-stream ceiling - so both their cells carry `<=`, and the parent's do
+    # because the column's every cell came from them; with no fit record there
+    # is no unmarked host figure to keep bare.
+    cublas = next(r for r in all_rows if r.name.strip() == "cuBLAS Workspaces")
+    for r in (ssm, cublas):
+        assert 2 in r.max_cols and 3 in r.max_cols, r
+    assert 2 in runtime.max_cols, runtime
+    assert 3 in runtime.max_cols, runtime
+
+
+def test_the_runtime_parent_sums_children_that_read_different_records():
+    """`RUNTIME` is one row over children that do not all agree.
+
+    Its compute child reads the fit record when the load read states no
+    `sched_reserve` pair at all - a load killed before reserving, whose trial
+    pass did - while the workspaces come from the run's own system_info line,
+    so the parent names no source: only the child whose figure is arithmetic
+    says so. It names no source either, and its cells are its children's
+    bytes summed once, so no cell is a GiB column's rounding of another
+    cell's.
+    """
+    facts = base_facts()
+    facts["fit_compute_dev"] = 1018.0
+    facts["fit_compute_host"] = 120.0
+    facts["ssm_bytes"] = 0
+    facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)  # 256 MiB
+    facts["cc"] = 12.0
+    all_rows, root_rows = mb.build_rows(facts)
+    parent = next(r for r in root_rows if r.name == "RUNTIME")
+    fit = next(r for r in all_rows if r.name.strip() == "Compute Buffer")
+    assert parent in root_rows and fit not in root_rows
+    assert parent.source == "", parent
+    assert fit.source == "log fit", fit  # the record, not which attempt printed it
+    # 1018 MiB device + 120 MiB host of fit, and 8 x 32 MiB of workspaces
+    assert _num(parent.total) == round((1018.0 + 120.0 + 256.0) / 1024.0, 2), parent
+    assert _num(parent.vram) == round((1018.0 + 256.0) / 1024.0, 2), parent
+    assert _num(parent.ram) == 0.12, parent
+    assert _num(fit.total) == round((1018.0 + 120.0) / 1024.0, 2), fit
+    # The mark is per column, not per row: the fit child's figures are records
+    # and print bare, the two scratch rows are maxima, so the parent marks the
+    # columns a maximum entered and leaves the fit-only column bare.
+    assert 2 in parent.max_cols and 2 not in fit.max_cols
+    assert 3 in parent.max_cols and 3 not in fit.max_cols
+    assert 4 not in parent.max_cols
+
+
+def test_each_context_reserves_its_own_compute_buffer():
+    """A speculative run holds one compute buffer per context, and prints one row.
+
+    `sched_reserve` states a device/host pair per `llama_context`, and llama.cpp
+    creates the draft's context mid-load (`creating MTP draft context`,
+    common/speculative.cpp), so a speculative run has two live buffers at once.
+    A fit block states only the ONE attempt it was fitting - on a speculative run
+    that was the draft's - so a row reading it puts one
+    context's buffer on the table as the run's whole compute cost and leaves
+    the target's off it. Each context gets its own row, naming the record that
+    sized it; a context that re-reserves keeps the figure live at the end of
+    the load rather than a sum of its trials.
+    """
+    shard = make_gguf(tmp("reserve.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = tmp("reserve.log")
+    make_log_lines(log, [
+        LOAD_PASS_MMAP,
+        'sched_reserve:      CUDA0 compute buffer size =  3290.32 MiB',
+        'sched_reserve:  CUDA_Host compute buffer size =  1017.03 MiB',
+        "common_speculative_init_result: creating MTP draft context"
+        " against the target model '/m.gguf'",
+        'sched_reserve:      CUDA0 compute buffer size =  3125.02 MiB',
+        'sched_reserve:  CUDA_Host compute buffer size =   987.02 MiB',
+        # the same context re-reserving at the end of the load: the last
+        # figure is the buffer that stayed live, so it is the row's cells
+        'sched_reserve:      CUDA0 compute buffer size =  3300.10 MiB',
+        MODEL_LOADED,
+    ])
+    with open(log, "a") as f:
+        # the fit block llama.cpp prints for the draft context only: its
+        # `compute` column repeats a reserve this frame already counts, so
+        # nothing reads it while the reserves are there
+        f.write(json.dumps({"type": "fit_memory_breakdown",
+                            "data": {"unit": "MiB", "rows": [
+                                {"kind": "device", "name": "CUDA0",
+                                 "total": 1000.0, "free": 500.0,
+                                 "compute": 3125.0}]}}) + "\n")
+    out = run_budget(log, [shard])
+    rows = table_cells(out)
+    model = next(r for n, r in rows.items() if n == "Compute Buffer (model)")
+    draft = next(r for n, r in rows.items() if n == "Compute Buffer (draft)")
+    assert not model["is_root"] and not draft["is_root"], out
+    for r in (model, draft):
+        assert r["Source"] == "log sched_reserve", r  # the record, per row
+    assert num(model, "VRAM GiB") == round(3290.32 / 1024, 2), model
+    assert num(model, "RAM GiB") == round(1017.03 / 1024, 2), model
+    assert num(draft, "VRAM GiB") == round(3300.10 / 1024, 2), draft
+    assert "3125.02" not in out, out  # the re-reserved figure is not added
+    assert "log fit" not in out, out  # and the fit block adds nothing here
+    parent = rows["RUNTIME"]
+    assert num(parent, "Total GiB") == round((3290.32 + 1017.03
+                                             + 3300.10 + 987.02) / 1024, 2), parent
+    # every cell here came from a record, so no column carries the max mark
+    assert not any(v.startswith("<=") for k, v in parent.items()
+                   if k.endswith("GiB")), parent
+
+
+def test_dspark_draft_opens_its_own_pass():
+    """A dspark draft opens its own load pass, and both contexts' records are read.
+
+    Unlike an MTP draft, a dspark draft model is loaded as a separate GGUF in
+    its own `load_tensors` pass. The target's `sched_reserve`, `llama_kv_cache`
+    and `llama_memory_recurrent` records sit in the second-to-last real load,
+    the draft's in the last. The chosen pass is the draft's, so without the
+    merge the target's records are never read: its compute buffer, KV and
+    recurrent state leave the table, and a live nvidia-smi reading exceeds
+    the frame's TOTAL by the target's reserve plus its cache.
+    """
+    shard = make_gguf(tmp("dspark.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = tmp("dspark.log")
+    make_log_lines(log, [
+        # pass 3: the target's real load
+        LOAD_PASS_MMAP,
+        'sched_reserve:      CUDA0 compute buffer size =  692.63 MiB',
+        'sched_reserve:  CUDA_Host compute buffer size =  265.54 MiB',
+        'llama_memory_recurrent: size =    3.66 MiB (     1 cells,  48 layers,  1 seqs  0 rs_seq), R (f32):    3.66 MiB',
+        'llama_kv_cache: size =  510.25 MiB ( 40192 cells,   8 layers,  1/1 seqs), K (q8_0):  333.62 MiB, V (q4_0):  176.62 MiB',
+        'llama_kv_cache: size =  130.00 MiB (  2048 cells,  40 layers,  1/1 seqs), K (q8_0):   85.00 MiB, V (q4_0):   45.00 MiB',
+        # pass 4: the draft's real load
+        LOAD_PASS_MMAP,
+        'sched_reserve:      CUDA0 compute buffer size = 1575.73 MiB',
+        'sched_reserve:  CUDA_Host compute buffer size =   92.04 MiB',
+        'llama_kv_cache: size =  157.00 MiB ( 40192 cells,   1 layers,  1/1 seqs), K (f16):   78.50 MiB, V (f16):   78.50 MiB',
+        'llama_kv_cache: size =   18.00 MiB (  2304 cells,   2 layers,  1/1 seqs), K (f16):    9.00 MiB, V (f16):    9.00 MiB',
+        MODEL_LOADED,
+    ])
+    out = run_budget(log, [shard])
+    rows = table_cells(out)
+    # two compute buffer rows, one per context
+    model = next(r for n, r in rows.items() if n == "Compute Buffer (model)")
+    draft = next(r for n, r in rows.items() if n == "Compute Buffer (draft)")
+    assert num(model, "VRAM GiB") == round(692.63 / 1024, 2), model
+    assert num(model, "RAM GiB") == round(265.54 / 1024, 2), model
+    assert num(draft, "VRAM GiB") == round(1575.73 / 1024, 2), draft
+    assert num(draft, "RAM GiB") == round(92.04 / 1024, 2), draft
+    # the target's recurrent state is in the table
+    assert "RECURRENT STATE" in rows, out
+    assert num(rows["RECURRENT STATE"], "Total GiB") == round(3.66 / 1024, 2), rows
+    # the target's KV records are merged in: four rows, not two
+    kv_rows = [n for n, r in rows.items()
+               if r["is_root"] is False and "Layers" in n]
+    assert len(kv_rows) == 4, kv_rows  # target's 2 + draft's 2
+    # the RUNTIME parent sums both reserves
+    parent = rows["RUNTIME"]
+    expected = round((692.63 + 265.54 + 1575.73 + 92.04) / 1024, 2)
+    assert num(parent, "Total GiB") == expected, parent
+
+
+def test_a_draft_contexts_zero_state_does_not_delete_the_targets():
+    """A draft context holding no recurrent state does not revoke the target's.
+
+    llama.cpp prints one `llama_memory_recurrent: size` line per context, so a
+    hybrid run with an MTP draft context states its own state and then the
+    draft's `0.00`. Read as one last-wins figure, the zero deleted a state the
+    run really holds, and the row - and the whole `RECURRENT STATE` category -
+    left the table: a missing line item reads as a run that allocated none.
+    """
+    shard = make_gguf(tmp("rs.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = make_log_lines(tmp("rs.log"), [
+        LOAD_PASS_MMAP,
+        'llama_memory_recurrent: size =  251.25 MiB (     1 cells,  32 layers,'
+        '  1 seqs  4 rs_seq), R (f32):   11.25 MiB',
+        'llama_memory_recurrent:  CUDA0 RS buffer size =  251.25 MiB'
+        ' ( 1280 cells,  32 layers,  1/1 seqs,  8 bufs)',
+        "common_speculative_init_result: creating MTP draft context"
+        " against the target model '/m.gguf'",
+        'llama_memory_recurrent: size =    0.00 MiB (     1 cells,  32 layers,'
+        '  1 seqs  0 rs_seq), R (f32):    0.00 MiB',
+        MODEL_LOADED,
+    ])
+    out = run_budget(log, [shard])
+    rows = table_cells(out)
+    assert "RECURRENT STATE" in rows, out
+    assert num(rows["RECURRENT STATE"], "Total GiB") == round(251.25 / 1024, 2), rows
+    assert rows["RECURRENT STATE"]["VRAM GiB"] == "0.25", rows  # CUDA0, per the record
+
+
+def test_the_nextn_rows_print_their_own_record():
+    """The handoff buffer the draft context reads is its own line item.
+
+    llama.cpp allocates the nextn/MTP hidden-state rows in their own context
+    (src/llama-context.cpp), on the device the record names, only when a draft
+    speculative implementation exists - and that allocation appears in no fit
+    block column, so the fit block's `unaccounted` figure is where the log
+    hides it. Its size is a record's own words, already resolved, so the cells
+    carry no `<=`: the rows are resident for the run's whole life, and the
+    record identifier stays in the row's title verbatim.
+    """
+    shard = make_gguf(tmp("nextn.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = make_log_lines(tmp("nextn.log"), [
+        LOAD_PASS_MMAP,
+        'sched_reserve:      CUDA0 compute buffer size =   500.00 MiB',
+        'h_nextn_dev_alloc:  CUDA0 h_nextn buffer size =   20.01 MiB',
+        MODEL_LOADED,
+    ])
+    out = run_budget(log, [shard])
+    rows = table_cells(out)
+    row = next(r for n, r in rows.items() if n == "Nextn Buffer (h_nextn)")
+    assert not row["is_root"] and row["Source"] == "log", row
+    assert num(row, "Total GiB") == round(20.01 / 1024, 2), row
+    assert num(row, "VRAM GiB") == round(20.01 / 1024, 2), row
+    assert row["RAM GiB"] == "-" and row["DISK GiB"] == "-", row  # placed, not guessed
+    parent = rows["RUNTIME"]
+    assert num(parent, "Total GiB") == round((500.00 + 20.01) / 1024, 2), parent
+    assert "Nextn" not in out.split("How to read the table:")[1], out  # no item: a record
+
+
+def test_total_is_sum_of_roots():
+    """The TOTAL row's Total GiB equals the sum of the root categories'."""
+    facts = base_facts()
+    facts["cc"] = 12.0
+    facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)
+    all_rows, root_rows = mb.build_rows(facts)
+    total_row = next(r for r in all_rows if r.name == "TOTAL")
+    roots = [r for r in root_rows if r.name != "TOTAL"]
+    total = _num(total_row.total)
+    assert total is not None
+    root_sums = [_num(r.total) for r in roots]
+    assert all(v is not None for v in root_sums)
+    assert abs(total - sum(v for v in root_sums if v is not None)) < 0.01  # type: ignore[operator]
+
+
+def test_the_max_mark_reaches_only_cells_that_include_a_max():
+    """`<=` marks a cell, not a row: it spreads up a column and no further.
+
+    A reader comparing this frame with a live `nvidia-smi` figure subtracts a
+    column, so a mark on the wrong cell would understate a figure the log
+    measured. Here the workspaces row is a maximum and the fit row is a record,
+    so the runtime parent and the TOTAL row mark the columns a maximum entered
+    - and the RAM column, holding only the fit record's host figure, stays
+    bare in both. Nothing above the table prints the mark at all.
+    """
+    facts = base_facts()
+    facts["fit_compute_dev"] = 1018.0
+    facts["fit_compute_host"] = 120.0
+    facts["ssm_bytes"] = 0
+    facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)
+    facts["cc"] = 12.0
+    all_rows, root_rows = mb.build_rows(facts)
+    cublas = next(r for r in all_rows if r.name.strip() == "cuBLAS Workspaces")
+    assert 2 in cublas.max_cols, cublas
+    for name in ("Compute Buffer", "TENSORS"):
+        r = next(x for x in all_rows if x.name.strip() == name)
+        assert not (2 in r.max_cols or 3 in r.max_cols or 4 in r.max_cols or 5 in r.max_cols), r
+    parent, total = (next(r for r in root_rows if r.name == "RUNTIME"),
+                    next(r for r in all_rows if r.name == "TOTAL"))
+    assert 2 in parent.max_cols and 3 in parent.max_cols, parent
+    assert 4 not in parent.max_cols, parent
+    assert 2 in total.max_cols and 3 in total.max_cols, total
+    assert 4 not in total.max_cols, total
+    out = mb.build_table(facts, no_color=True)
+    lines = out.splitlines()
+    head = lines[:next(i for i, ln in enumerate(lines) if ln.startswith("Category"))]
+    assert not any("<=" in ln for ln in head), "\n".join(head)
+    # the mark is a mark a reader can misread, so the footnote says what it means
+    assert any('<= in a cell: the most that line item can cost' in ln for ln in lines), out
+
+
+def test_a_dash_marks_no_column_and_carries_nothing_up():
+    """A row that states no figure in a column cannot make that column a maximum.
+
+    The mark says a figure this row states is a static maximum, so a dash - no
+    figure at all - marks neither its own cell nor a parent's nor the TOTAL
+    row's cell: a reader subtracting the marked part of a column to compare it
+    with a live `nvidia-smi` reading would be subtracting a quantity no row
+    claims. Pinned on the rule itself (`_mark_cols` reading a row's cells)
+    because no log's records reach the combination: each derived scratch row
+    fills every column it marks, so the guard has no frame to be caught in.
+    """
+    both_max = mb.Row("RUNTIME", "1", "1.00", "1.00", "-", "-", "log",
+                      (2, 3, 4, 5))
+    assert mb._mark_cols([both_max]) == (2, 3), both_max  # RAM, DISK are dashes
+    assert not mb._mark_cols([mb.Row("RUNTIME", "1", "-", "-", "-", "-",
+                                     "log", (2, 3))]), "all its marks are dashes"
+    # a row that marks only dashes adds nothing to what the other rows mark
+    assert mb._mark_cols([both_max, mb.Row("KV CACHE", "1", "-", "-", "-",
+                                           "-", "log", (4,))]) == (2, 3)
+    # and the print step never sits the mark on the dash it did not measure
+    line = mb._print_row(both_max, 20, None)
+    assert "<=-" not in line and "<=" in line, line
+
+
+def test_column_width_fits_longest_name():
+    """Every data row's first column ends at the separator's column boundary."""
+    facts = base_facts()
+    facts["cc"] = 12.0
+    facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)
+    out = mb.build_table(facts, no_color=True)
+    lines = out.splitlines()
+    sep = next(ln for ln in lines if ln.startswith("-"))
+    col_w = len(sep.split()[0])
+    in_table, checked = False, 0
+    for ln in lines:
+        if ln.startswith("Category"):
+            in_table = True
+            continue
+        if in_table:
+            if ln.startswith("-"):
+                continue
+            assert ln[col_w] == " ", (ln, col_w)
+            checked += 1
+            if ln.startswith("TOTAL"):
+                break
+    assert checked > 0, "no data rows found"
+
+
+def test_placement_only_where_the_log_names_a_tensor():
+    """A tensor lands in a placement column only from a record naming it.
+
+    The fallback line names one tensor and counts a group of 8, so its bytes
+    may be counted ONCE - never the named tensor's bytes times the count. This
+    log prints no `load_tensors: layer N assigned to device X` record either,
+    so the tensor no record names at all gets a dash: the block's layer record
+    is the only other evidence that can place it, and it is not here.
+    """
+    facts = base_facts()
+    # three categories: Experts (host 0.50 GiB), Dense FFN (host 0.25 GiB),
+    # Attention (nothing placed)
+    facts["categories"] = {
+        "Experts": {"count": 1, "total_bytes": int(0.50 * 1024**3),
+                    "device_bytes": 0, "host_bytes": int(0.50 * 1024**3),
+                    "disk_bytes": 0},
+        "Dense FFN": {"count": 1, "total_bytes": int(0.25 * 1024**3),
+                      "device_bytes": 0, "host_bytes": int(0.25 * 1024**3),
+                      "disk_bytes": 0},
+        "Attention": {"count": 1, "total_bytes": int(0.125 * 1024**3),
+                      "device_bytes": 0, "host_bytes": 0,
+                      "disk_bytes": 0},
+    }
+    facts["tensors"] = {"total": int(0.875 * 1024**3), "dev": 0,
+                       "host": int(0.75 * 1024**3), "disk": 0, "count": 3}
+    rows = table_cells(mb.build_table(facts, no_color=True))
+    experts = rows["Experts"]
+    assert num(experts, "RAM GiB") == 0.50, experts
+    assert num(experts, "VRAM GiB") is None, experts
+    ffn = rows["Dense FFN"]
+    assert num(ffn, "RAM GiB") == 0.25, ("the group count must not multiply", ffn)
+    attn = rows["Attention"]
+    for col in ("VRAM GiB", "RAM GiB", "DISK GiB"):
+        assert num(attn, col) is None, ("never named: a dash, not an assumed device",
+                                        attn)
+    tens = rows["TENSORS"]
+    assert num(tens, "RAM GiB") == 0.75, tens
+    assert num(tens, "VRAM GiB") is None, tens
+
+
+def test_lazy_read_lands_in_disk_column():
+    """A `lazy read enabled` record puts that tensor's bytes in the DISK column."""
+    facts = base_facts()
+    facts["categories"] = {
+        "Embeddings": {"count": 1, "total_bytes": int(1.00 * 1024**3),
+                      "device_bytes": 0, "host_bytes": 0,
+                      "disk_bytes": int(1.00 * 1024**3)},
+    }
+    facts["tensors"] = {"total": int(1.00 * 1024**3), "dev": 0, "host": 0,
+                       "disk": int(1.00 * 1024**3), "count": 1}
+    rows = table_cells(mb.build_table(facts, no_color=True))
+    assert num(rows["Embeddings"], "DISK GiB") == 1.00, rows["Embeddings"]
+    assert num(rows["Embeddings"], "VRAM GiB") is None, rows["Embeddings"]
+
+
+def test_layer_records_place_a_blocks_tensors():
+    """A block number is a placement record's address, even without a name.
+
+    `load_tensors: layer N assigned to device X` is DEBUG output llama.cpp
+    prints once per repeating layer and once more for the output layer, and
+    every tensor created in a layer takes that layer's device. So a tensor the
+    log never names by name is still placed by its block number: blk.0 and blk.1
+    take those layers' records, and a block id past the last repeating layer (an
+    MTP head's extra block) takes the output layer's record, the largest id the
+    pass printed. Level is not a filter: these records are debug ones.
+    """
+    facts = base_facts()
+    facts["categories"] = {
+        "Attention": {"count": 1, "total_bytes": int(0.25 * 1024**3),
+                      "device_bytes": int(0.25 * 1024**3), "host_bytes": 0,
+                      "disk_bytes": 0},
+        "Dense FFN": {"count": 1, "total_bytes": int(0.25 * 1024**3),
+                      "device_bytes": int(0.25 * 1024**3), "host_bytes": 0,
+                      "disk_bytes": 0},
+        "MTP": {"count": 1, "total_bytes": int(0.125 * 1024**3),
+                "device_bytes": 0, "host_bytes": int(0.125 * 1024**3),
+                "disk_bytes": 0},
+        "Output": {"count": 1, "total_bytes": int(0.50 * 1024**3),
+                   "device_bytes": 0, "host_bytes": int(0.50 * 1024**3),
+                   "disk_bytes": 0},
+    }
+    facts["tensors"] = {"total": int(1.125 * 1024**3), "dev": int(0.50 * 1024**3),
+                       "host": int(0.625 * 1024**3), "disk": 0, "count": 4}
+    rows = table_cells(mb.build_table(facts, no_color=True))
+    assert num(rows["Attention"], "VRAM GiB") == 0.25, rows["Attention"]
+    assert num(rows["Dense FFN"], "VRAM GiB") == 0.25, rows["Dense FFN"]
+    mtp = rows["MTP"]
+    assert num(mtp, "RAM GiB") == 0.12, ("blk.2 is past the repeating layers,"
+                                           " so it takes the output record", mtp)
+    out = rows["Output"]
+    assert num(out, "RAM GiB") == 0.50, ("the output-layer record (layer 2 = CPU)"
+                                          " places output.weight", out)
+    assert out["Source"] == "GGUF + log", out
+    tens = rows["TENSORS"]
+    assert num(tens, "VRAM GiB") == 0.50, tens
+    assert num(tens, "RAM GiB") == 0.62, tens  # 0.125 + 0.50, both from layer records
+
+
+def test_output_layer_record_places_output_weights():
+    """An output head's name is placement, a llama.cpp code application.
+
+    llama.cpp's tensor table (src/llama-arch.cpp) files `output.weight`,
+    `output_norm.weight` and the six `output_hc_*` tensors under the output
+    layer, so the record naming the pass's largest layer id gives their device.
+    The same table files `token_embd.weight` and `per_layer_token_embd.weight`
+    under the INPUT layer, which llama.cpp pins to the CPU device
+    (`dev_input = { cpu_dev, ... }`, src/llama-model.cpp) without printing a
+    record, so a name on that layer no record names stays a dash; so does any
+    name the table does not file in the output layer.
+    Every llama.cpp code placement is named in the row's Source cell.
+    """
+    facts = base_facts()
+    facts["categories"] = {
+        "Output": {"count": 3, "total_bytes": int(0.75 * 1024**3),
+                   "device_bytes": int(0.75 * 1024**3), "host_bytes": 0,
+                   "disk_bytes": 0},
+        "Embeddings": {"count": 1, "total_bytes": int(0.50 * 1024**3),
+                       "device_bytes": 0, "host_bytes": 0,
+                       "disk_bytes": 0},
+        "Other": {"count": 1, "total_bytes": int(0.25 * 1024**3),
+                  "device_bytes": 0, "host_bytes": 0,
+                  "disk_bytes": 0},
+    }
+    facts["tensors"] = {"total": int(1.50 * 1024**3), "dev": int(0.75 * 1024**3),
+                       "host": 0, "disk": 0, "count": 5}
+    rows = table_cells(mb.build_table(facts, no_color=True))
+    out = rows["Output"]
+    assert num(out, "VRAM GiB") == 0.75, ("all three output names take the layer"
+                                            " 1 record", out)
+    assert out["Source"] == "GGUF + log", out["Source"]
+    for name in ("Embeddings", "Other"):
+        row = rows[name]
+        for col in ("VRAM GiB", "RAM GiB", "DISK GiB"):
+            assert num(row, col) is None, (name, col, row)
+
+
+def test_chatter_after_the_load_marker_is_not_parsed():
+    """The scan stops with the pass that loaded the model.
+
+    A live log's every following second is request chatter, and on a
+    log that is most of its records, none of which this table reads. So
+    a record of any shape that lands after the pass's `model loaded` line is
+    skipped - here a second layer record naming CPU, which would otherwise
+    repartition the tensor the run's own layer record placed on CUDA0.
+    """
+    shard = make_gguf(tmp("stop.gguf"),
+                      [("blk.0.attn_q.weight", (256, 1048576), I8, 0)])   # 0.25 GiB
+    log = make_log_lines(tmp("stop.log"), [
+        LOAD_PASS_MMAP,
+        'load_tensors: layer   0 assigned to device CUDA0, is_swa = 0',
+        MODEL_LOADED,
+        'srv  update_slots: all slots are idle',
+        'load_tensors: layer   0 assigned to device CPU, is_swa = 0',
+    ], levels=["info", "debug", "info", "debug", "debug"])
+    rows = table_cells(run_budget(log, [shard]))
+    att = rows["Attention"]
+    assert num(att, "VRAM GiB") == 0.25, ("the post-load CPU record did not"
+                                            " repartition it", att)
+    assert num(att, "RAM GiB") is None, att
+
+
+def test_a_second_run_reopens_the_scan():
+    """An untruncated log still reads whole: the later run is the chosen pass.
+
+    The stop is a raw-bytes question, and a newer `load_tensors: loading model
+    tensors` marker past the last `model loaded` line is exactly the fact that
+    a newer pass exists, so the parse covers both runs and the last complete
+    one wins - here run 2 placed its tensor on CPU.
+    """
+    shard = make_gguf(tmp("two.gguf"),
+                      [("blk.0.attn_q.weight", (256, 1048576), I8, 0)])   # 0.25 GiB
+    log = make_log_lines(tmp("two.log"), [
+        LOAD_PASS_MMAP,
+        'load_tensors: layer   0 assigned to device CUDA0, is_swa = 0',
+        MODEL_LOADED,
+        'srv  update_slots: all slots are idle',
+        LOAD_PASS_MMAP,
+        'load_tensors: layer   0 assigned to device CPU, is_swa = 0',
+        MODEL_LOADED,
+    ], levels=["info", "debug", "info", "debug", "info", "debug", "info"])
+    out = run_budget(log, [shard])
+    sel = mb.scan_log(log)
+    assert (sel["chosen_pass"], sel["pass_total"]) == (2, 2), ("the scan stopped before run 2", sel)
+    rows = table_cells(out)
+    att = rows["Attention"]
+    assert num(att, "RAM GiB") == 0.25, ("run 2's layer record wins", att)
+    assert num(att, "VRAM GiB") is None, att
+
+
+def test_fit_record_after_the_marker_is_not_read():
+    """The scan breaks at the load phase, so a fit breakdown llama.cpp prints
+    AFTER `model loaded` (the shutdown one) is no longer read: a slight
+    deviation in one log is not worth the hundredfold read that reading on
+    would cost. The row reads the last fit breakdown the load phase prints."""
+    log = tmp("fit.log")
+    make_log_lines(log, [LOAD_PASS_MMAP])
+    with open(log, "a") as f:
+        # the load phase's fit record: the row reads this one
+        f.write(json.dumps({"type": "fit_memory_breakdown",
+                            "data": {"unit": "MiB", "rows": [
+                                {"kind": "device", "name": "CUDA0",
+                                 "total": 1000.0, "free": 500.0,
+                                 "compute": 100.0}]}}) + "\n")
+        f.write(rec(MODEL_LOADED, t=1002))
+        # the shutdown fit record: no longer read
+        f.write(json.dumps({"type": "fit_memory_breakdown",
+                            "data": {"unit": "MiB", "rows": [
+                                {"kind": "device", "name": "CUDA0",
+                                 "total": 1000.0, "free": 500.0,
+                                 "compute": 999.0}]}}) + "\n")
+    L = mb.scan_log(log)
+    rows = (L["log_facts"]["fit"] or {}).get("rows", [])
+    dev = next((r for r in rows if r.get("kind") == "device"), None)
+    assert dev is not None, "the load phase's fit record was skipped"
+    assert dev.get("compute") == 100.0, \
+        ("the shutdown fit record was read", dev)
+
+
+def test_the_bare_words_are_not_a_marker():
+    """Prompt text the model echoed holds these words; it must not read as a
+    record. This repo's log contains `fit_memory_breakdown` 171 times inside
+    such text, and one quote at the tail would drag the parse region to EOF.
+    """
+    log = make_log_lines(tmp("quote.log"), [
+        LOAD_PASS_MMAP,
+        MODEL_LOADED,
+        'slot launch_slot_: {"type": "fit_memory_breakdown", "rows": []}',
+        'srv  update_slots: the prompt said "load_tensors: loading model tensors"',
+    ])
+    b = mb.scan_boundary(log)
+    assert b is not None and b < os.path.getsize(log), \
+        ("a quoted marker extended the region", b, os.path.getsize(log))
+    assert (mb.scan_log(log)["log_facts"]["fit"] is None), "the quote parsed as a record"
+
+
+def test_classify_categories():
+    """The name-pattern classifier, one row per shape it recognises."""
+    cases = [("token_embd.weight", "Embeddings"),
+             # an input-layer norm joins the row its layer is on
+             ("token_embd_norm.weight", "Embeddings"),
+             ("output.weight", "Output"),
+             ("v.patch_mlp.layer1.weight", "Vision"),
+             ("mm.0.weight", "Multimodal"),
+             ("blk.3.hc_attn_down.weight", "HC"),
+             ("blk.3.attn_qkv.weight", "Attention"),
+             ("blk.3.post_attention_norm.weight", "Attention"),
+             ("blk.3.ssm_conv1d.weight", "SSM"),
+             ("per_layer_token_embd.weight", "PLE"),
+             ("blk.3.ple_embedding.weight", "PLE"),
+             ("blk.3.indexer.k_w", "Indexer"),
+             ("blk.3.ffn_gate_inp.weight", "Router/Gate"),
+             ("blk.3.ffn_down_exps.weight", "Experts"),
+             # a fused gate+up expert projection: the `_exps` suffix names the
+             # row, so a fused model's largest weights do not fall into Other
+             ("blk.3.ffn_gate_up_exps.weight", "Experts"),
+             # a norm layer's gate and down projections: the same two
+             # projections llama.cpp fuses into `ffn_gate_up_exps`, only
+             # named inside the norm layer, gated by the norm's own top-k
+             ("blk.3.ffn_norm_gate_up.weight", "Experts"),
+             ("blk.3.ffn_norm_gate_down.weight", "Experts"),
+             ("blk.3.ffn_down.weight", "Dense FFN"),
+             ("blk.3.engram_i", "Engram"),
+             ("blk.3.loop_q_ctrl_down.weight", "Loop"),
+             ("blk.64.nextn.enorm.weight", "MTP"),
+             ("something.unexpected", "Other")]
+    for name, want in cases:
+        assert mb.classify(name) == want, (name, mb.classify(name), want)
+
+
+def test_two_model_ggufs_stay_separate_models():
+    """Every GGUF the log loads is a model of its own: own row, own total.
+
+    A `-mtp` basename proves nothing, so the log's records decide: the first
+    model GGUF a load names is this table's model, a later one is another
+    model whose bytes never join the model's tensor categories.
+    """
+    a = make_gguf(tmp("model_a.gguf"),
+                  [("blk.0.ffn_down_exps.weight", (512, 1048576), I8, 0)])  # 0.50 GiB
+    b = make_gguf(tmp("model_b-mtp.gguf"),
+                  [("blk.9.ffn_down_exps.weight", (1024, 1048576), I8, 0)])  # 1.00 GiB
+    log = make_log_lines(tmp("two.log"), [
+        "srv    load_model: local path '%s'" % a,
+        "llama_model_loader: loaded meta data with 5 key-value pairs and 1 tensors from %s" % a,
+        'print_info: file size   = 0.50 GiB (8.00 BPW)',
+        'print_info: file type   = I8',
+        LOAD_PASS_MMAP,
+        "llama_model_loader: loaded meta data with 9 key-value pairs and 1 tensors from %s" % b,
+        'print_info: file size   = 1.00 GiB (8.00 BPW)',
+        MODEL_LOADED,
+    ])
+    out = run_budget(log, [])
+    # each block names itself on its own line, and the model's block carries
+    # the log's `file type` string while the second model's block does not: that
+    # record was keyed to the model file, and no figure may cross the two.
+    assert any(l.startswith("  model (1 file, I8):") for l in out.splitlines()), out
+    assert any(l.startswith("  second model (1 file):") for l in out.splitlines()), out
+    rows = table_cells(out)
+    # the model's rows hold the model's bytes only
+    assert rows["TENSORS"]["Tensors"] == "1", out
+    assert num(rows["Experts"], "Total GiB") == 0.50, out
+    # and each file's block states its own figures
+    a_block = [l for l in out.splitlines() if l.strip().startswith("total:")]
+    assert any("0.50 GiB" in l and "1 tensors, 0.50 GiB" in l for l in a_block), out
+    assert any("1.00 GiB" in l and "1 tensors, 1.00 GiB" in l for l in a_block), out
+    assert not any("1.50 GiB" in l for l in out.splitlines()), \
+        "the two models were added into one total:\n%s" % out
+    # the second model has its own root row; nothing calls it a draft, because
+    # the log never created a draft context.
+    assert "2ND MODEL" in rows, list(rows)
+    assert "DRAFT" not in rows, list(rows)
+
+
+def test_explicit_shards_stay_separate_models():
+    """Two whole models named as shards are still two models, not one total.
+
+    The frame's rule is the log's records, and naming the files by hand changes
+    only where the paths come from: the first model GGUF is this table's model,
+    a later one is another model with its own block and its own total. Bucketing
+    an explicit list by basename instead would join both files into one block,
+    so the same two files would budget more than the log's own paths say.
+    """
+    a = make_gguf(tmp("exp_a.gguf"),
+                  [("blk.0.ffn_down_exps.weight", (512, 1048576), I8, 0)])  # 0.50 GiB
+    b = make_gguf(tmp("exp_b.gguf"),
+                  [("blk.9.ffn_down_exps.weight", (1024, 1048576), I8, 0)])  # 1.00 GiB
+    log = make_log_lines(tmp("exp_two.log"), [
+        "srv    load_model: local path '%s'" % a,
+        "llama_model_loader: loaded meta data with 5 key-value pairs and 1 tensors from %s" % a,
+        'print_info: file size   = 0.50 GiB (8.00 BPW)',
+        'print_info: file type   = I8',
+        LOAD_PASS_MMAP,
+        "llama_model_loader: loaded meta data with 9 key-value pairs and 1 tensors from %s" % b,
+        'print_info: file size   = 1.00 GiB (8.00 BPW)',
+        MODEL_LOADED,
+    ])
+    out = run_budget(log, [a, b])
+    lines = out.splitlines()
+    # one block per GGUF, and the provenance line says where they came from
+    assert any(l.startswith("  model (1 file, I8):") for l in lines), out
+    assert any(l.startswith("  second model (1 file):") for l in lines), out
+    assert any(l.startswith("GGUF:     named on the command line") for l in lines), out
+    rows = table_cells(out)
+    # the model's tensor categories hold the model's bytes only
+    assert rows["TENSORS"]["Tensors"] == "1", out
+    assert num(rows["Experts"], "Total GiB") == 0.50, out
+    # each block states its own total, and neither is the two files added up
+    totals = [l for l in lines if l.strip().startswith("total:")]
+    assert any("0.50 GiB" in l and "1 tensors, 0.50 GiB" in l for l in totals), out
+    assert any("1.00 GiB" in l and "1 tensors, 1.00 GiB" in l for l in totals), out
+    assert not any("1.50 GiB" in l for l in lines), \
+        "the two models were added into one total:\n%s" % out
+    assert "2ND MODEL" in rows, list(rows)
+
+
+def test_explicit_shards_pull_in_the_log_projector():
+    """A list of the model's shards pulls in the log's projector.
+
+    The run's projector is part of its load: a `loaded multimodal model`
+    record states it outright, so a command line that names only the model's
+    shards keeps the projector in the frame as its own block, with its own
+    total, and the `GGUF:` line says where it came from. The log spells the
+    file under a mount root the shell cannot open, so it is resolved beside
+    the command line's own files.
+    """
+    a = make_gguf(tmp("exp_proj_a.gguf"),
+                  [("blk.0.ffn_down_exps.weight", (512, 1048576), I8, 0)])  # 0.50 GiB
+    make_gguf(tmp("mmproj-exp_proj.gguf"),
+              [("mm.1.bias", (5120, 1, 1, 1), I8, 0)])  # the projector, beside the model
+    log = make_log_lines(tmp("exp_proj.log"), [
+        "srv    load_model: local path '%s'" % a,
+        "llama_model_loader: loaded meta data with 5 key-value pairs and 1 tensors from %s" % a,
+        'print_info: file size   = 0.50 GiB (8.00 BPW)',
+        'print_info: file type   = I8',
+        LOAD_PASS_MMAP,
+        'mtmd_model_loader: n_tensors:    298',
+        'load_tensors: loaded 298 tensors from /models/hub/mmproj-exp_proj.gguf',
+        'load_hparams: model size:       512.00 MiB',
+        'load_hparams: metadata size:   1.00 MiB',
+        'mtmd_context: CPU compute buffer size =  256.00 MiB',
+        "srv    load_model: [mtmd] estimated worst-case memory usage of mmproj "
+        "is 768.00 MiB (took 4.43 ms)",
+        "srv    load_model: [mtmd] adding 256.00 MiB to fit_params_target for device CPU",
+        "srv    load_model: loaded multimodal model, '/models/hub/mmproj-exp_proj.gguf'",
+        MODEL_LOADED,
+    ])
+    out = run_budget(log, [a])
+    lines = out.splitlines()
+    # the projector is its own block, with its own total, and the provenance
+    # line names where it came from
+    assert any(l.startswith("  projector (1 file):") for l in lines), out
+    assert any(l.startswith("GGUF:     named on the command line, "
+                            "projector located from the log")
+               for l in lines), out
+    rows = table_cells(out)
+    # the table keeps the projector's rows, named by their own records: a root
+    # row with children states no source, and each child names its own.
+    assert "PROJECTOR" in rows, list(rows)
+    assert rows["PROJECTOR"]["Source"] == "", rows
+    assert rows["Projector Tensors"]["Tensors"] == "298", rows
+    assert num(rows["Projector Tensors"], "Total GiB") == 0.50, rows
+    assert rows["Projector Tensors"]["Source"] == "GGUF + log", rows
+    assert num(rows["Projector Compute"], "Total GiB") == 0.25, rows
+    assert rows["Projector Compute"]["Source"] == "log", rows
+    assert num(rows["PROJECTOR"], "Total GiB") == 0.75, rows
+
+
+def test_an_explicit_shard_budgets_its_whole_split():
+    """One shard named on the command line is that whole split model, both files.
+
+    `llama-server -m` slurps the siblings, so a panel that walked only the file
+    typed here would report half the model. The expansion happens before the
+    grouping, so the block is the one model the log's records state, and it keeps
+    that model's own figures.
+    """
+    head = tmp("ex-00001-of-00002.gguf")
+    tail = tmp("ex-00002-of-00002.gguf")
+    make_gguf(head, [("blk.0.ffn_down_exps.weight", (512, 1048576), I8, 0)])
+    make_gguf(tail, [("blk.1.ffn_down_exps.weight", (512, 1048576), I8, 0)])
+    log = make_log_lines(tmp("ex_split.log"), [
+        "srv    load_model: local path '%s'" % head,
+        "llama_model_loader: loaded meta data with 5 key-value pairs "
+        "and 2 tensors from %s" % head,
+        'print_info: file size   = 1.00 GiB (8.00 BPW)',
+        'print_info: file type   = I8',
+        LOAD_PASS_MMAP,
+        MODEL_LOADED,
+    ])
+    out = run_budget(log, [head])
+    # one block, both shards listed, and the log's figures for that model on
+    # its total line: they come from the head's records, which is the path the
+    # siblings are entered under.
+    assert "model (2 files, I8):" in out, out
+    assert "(log: 2 tensors, 1.00 GiB)" in out, out
+    rows = table_cells(out)
+    assert rows["TENSORS"]["Tensors"] == "2", out
+    assert num(rows["Experts"], "Total GiB") == 1.00, out
+
+
+def test_per_file_config_attribution():
+    """A file's tensor count and size are keyed to THAT file, not to the log."""
+    a = make_gguf(tmp("cfg_a.gguf"),
+                  [("token_embd.weight", (1024, 1048576), I8, 0)])
+    b = make_gguf(tmp("cfg_b.gguf"),
+                  [("output.weight", (1024, 1048576), I8, 0)])
+    log = make_log_lines(tmp("cfg.log"), [
+        "llama_model_loader: loaded meta data with 3 key-value pairs and 7 tensors from %s" % a,
+        'print_info: file size   = 1.00 GiB (8.00 BPW)',
+        'llama_model_loader: model name:   First Model',
+        "llama_model_loader: loaded meta data with 3 key-value pairs and 99 tensors from %s" % b,
+        'print_info: file size   = 9.00 GiB (8.00 BPW)',
+        LOAD_PASS_MMAP,
+        MODEL_LOADED,
+    ])
+    out = run_budget(log, [])
+    # the header describes the model file, and the model file's own figures:
+    # the block's parenthetical counts the model file's tensors (7), never
+    # the second file's 99
+    assert "(log: 7 tensors, 1.00 GiB)" in out, out
+    assert "Model:    First Model (log)" in out, out
+    # the second file keeps its own count and size, on its own block
+    assert any("99 tensors, 9.00 GiB" in l for l in out.splitlines()), out
+    assert not any("99 tensors" in l and "cfg_a" in l for l in out.splitlines()), out
+
+
+def test_last_complete_pass():
+    """The fit trial's pass is never read for the per-pass rows."""
+    shard = make_gguf(tmp("pass.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = make_log_lines(tmp("pass.log"), [
+        LOAD_PASS_NONE,
+        'llama_kv_cache: size = 9999.00 MiB ( 99 cells,  1 layers,  1/1 seqs),'
+        ' K (f16): 4999.00 MiB, V (f16): 5000.00 MiB',
+        LOAD_PASS_MMAP,
+        'llama_kv_cache: size = 100.00 MiB ( 100 cells,  1 layers,  1/1 seqs),'
+        ' K (f16): 50.00 MiB, V (f16): 50.00 MiB',
+        MODEL_LOADED,
+    ])
+    out = run_budget(log, [shard])
+    sel = mb.scan_log(log)
+    assert (sel["chosen_pass"], sel["pass_total"]) == (2, 2), out  # the trial is not read
+    assert "9999" not in out, out
+    assert "KV CACHE" in out, out
+    rows = table_cells(out)
+    # the cell prints two decimals, so compare with that much tolerance
+    kv_gib = num(rows["KV CACHE"], "Total GiB")
+    assert kv_gib is not None
+    assert abs(kv_gib - 100.0 / 1024) < 0.005, out
+
+
+def test_quoted_patterns_in_noise_are_not_parsed():
+    """Debug chatter that QUOTES a scanned line is not that line.
+
+    A verbose log echoes the server's HTTP traffic, and that traffic quotes
+    the very records the parsers look for: patterns stay anchored at the
+    msg start, and a line over a MiB is skipped without reading it.
+    """
+    shard = make_gguf(tmp("noise.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = tmp("noise.log")
+    with open(log, "w") as f:
+        f.write(rec('srv    update_meta_info: model name:   Fake Model'))  # indented msg
+        f.write(rec('  llama_kv_cache: size = 8888.00 MiB ( 1 cells, 1 layers, 1/1 seqs),'
+                    ' K (f16): 4444.00 MiB, V (f16): 4444.00 MiB', level="debug"))
+        f.write(rec('print_info: file size   = 0.10 GiB (8.00 BPW)'))
+        f.write(rec('llama_model_loader: loaded meta data with 3 key-value pairs'
+                    ' and 1 tensors from /EVIL/x.gguf'))
+        f.write('{"type":"log","time":1,"level":"debug","msg":"'
+                + 'load_tensors: loading model tensors, this can take a while'
+                  '... (load_mode = none) ' + "x" * (2 << 20) + '"}\n')
+        f.write(rec(LOAD_PASS_MMAP))
+        f.write(rec(MODEL_LOADED))
+    out = run_budget(log, [shard])
+    assert "8888" not in out and "Fake Model" not in out and "/EVIL/" not in out, out
+    # the megabyte of quoted text quotes the pass-open line without being one
+    assert mb.scan_log(log)["pass_total"] == 1, out
+
+
+def test_dashes_not_zeros():
+    """A value with no source prints a labelled dash, and no row at all if
+    the whole line item has no source."""
+    facts = base_facts()
+    facts["kv_rows"] = [{"layers": 1, "k_quant": "f16", "v_quant": "f16",
+                        "size": 100.0, "v_mib": 0.0, "seqs": "1/1", "cells": 100000}]
+    facts["kv_mib"] = 100.0
+    facts["kv_place"] = None
+    out = mb.build_table(facts, no_color=True)
+    rows = table_cells(out)
+    assert "MoE CACHE" not in rows, out  # the log never printed a MoE cache line
+    assert rows["KV CACHE"]["VRAM GiB"] == "-", rows["KV CACHE"]
+    assert "  Rotation Buffers" not in out, out  # no rotation record in this log
+    for col in ("VRAM GiB", "RAM GiB", "DISK GiB"):
+        assert rows["TENSORS"][col] == "-", (col, rows["TENSORS"])
+
+
+def test_the_frame_names_no_pass():
+    """A load pass is a fact of the parser, not of the frame.
+
+    The pass index used to be printed three times over: `Load:` numbered the
+    pass every log-sourced row reads, the fit row numbered the one its record
+    printed in, and every placement cell said "the pass's". None of it is a
+    quantity, and a reader comparing two frames compares the `Log:` and `parsed`
+    lines, not an index the log itself does not print. The scan still chooses
+    the last complete pass, and the placement records still come from that one
+    pass only, so the selection is proven by what the table reads - here the
+    100 MiB KV of the real load, never the trial's 9999 - not by a label.
+    """
+    shard = make_gguf(tmp("once.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = tmp("once.log")
+    make_log_lines(log, [
+        LOAD_PASS_NONE,
+        'llama_kv_cache: size = 9999.00 MiB ( 99 cells,  1 layers,  1/1 seqs),'
+        ' K (f16): 4999.00 MiB, V (f16): 5000.00 MiB',
+        LOAD_PASS_MMAP,
+        'llama_kv_cache: size = 100.00 MiB ( 100 cells,  1 layers,  1/1 seqs),'
+        ' K (f16): 50.00 MiB, V (f16): 50.00 MiB',
+    ])
+    with open(log, "a") as f:  # the fit record the load phase prints
+        f.write(json.dumps({"type": "fit_memory_breakdown",
+                            "data": {"unit": "MiB", "rows": [
+                                {"kind": "device", "name": "CUDA0",
+                                 "compute": 300.0}]}}) + "\n")
+        f.write(rec(MODEL_LOADED, t=1007))
+    out = run_budget(log, [shard])
+    assert "pass" not in out, out  # no pass index, and no "the pass's" clause
+    rows = table_cells(out)
+    assert rows["COMPUTE BUFFER"]["Source"] == "log fit", rows["COMPUTE BUFFER"]
+    assert rows["KV CACHE"]["Source"] == "", rows["KV CACHE"]
+    # the load line still says what that pass did, in the log's own words
+    load = [ln for ln in out.splitlines() if ln.startswith("Load:")]
+    assert load and "load_mode = mmap" in load[0], out
+
+
+def test_a_split_model_shard_count_is_not_an_extra_gguf():
+    """`additional N GGUFs metadata loaded` counts the split model's OWN shards.
+
+    llama.cpp states one `loaded meta data ... from` path for a split model, so
+    those N loads are the shard files the block above already lists; printing
+    the count again read as a model this frame never lists. Only a surplus -
+    metadata for a GGUF no listed file explains - earns a line.
+    """
+    # a split model's own shards: the log states one path (llama.cpp names the
+    # head shard) and `locate_gguf_split` expands it to both files, so the
+    # model block lists two and the `additional 1` has nothing left to report.
+    a = make_gguf(tmp("sp-00001-of-00002.gguf"),
+                  [("blk.0.ffn_down_exps.weight", (512, 1048576), I8, 0)])
+    make_gguf(tmp("sp-00002-of-00002.gguf"),
+              [("blk.1.ffn_down_exps.weight", (512, 1048576), I8, 0)])
+    for name, extra, want in (("shard", 1, False), ("surplus", 3, True)):
+        log = make_log_lines(tmp("%s.log" % name), [
+            "srv    load_model: local path '%s'" % a,
+            "llama_model_loader: loaded meta data with 5 key-value pairs "
+            "and 2 tensors from %s" % a,
+            "llama_model_loader: additional %d GGUFs metadata loaded" % extra,
+            MODEL_LOADED,
+        ])
+        out = run_budget(log, [])
+        assert "model (2 files)" in out, out
+        stated = "more GGUF's metadata loaded" in out
+        assert stated == want, (name, extra, out)
+        if want:
+            # the surplus is the count this frame cannot account for, not the
+            # log's raw N: 3 loads for 2 listed shards leaves 2 to name.
+            assert "(log: 2 more GGUF's metadata loaded by that run," \
+                " not among the files listed above)" in out, out
+
+
+def test_recurrent_state_one_buffer_folds_to_the_row():
+    """One RS buffer whose cells all equal its parent's row says nothing extra.
+
+    The buffer's own row is dropped - a parent repeating a child's every cell
+    adds a line and names no memory the child does not name - and what stays is
+    a leaf row, so it keeps that child's Source cell: `log`, the record the
+    figure came from. Two buffers, or one that does not fill its parent, stay
+    listed as the parts they are, and then the parent names no source at all.
+    """
+    def render(name, msgs):
+        shard = make_gguf(tmp("rs_%s.gguf" % name),
+                          [("token_embd.weight", (4096, 256), I8, 0)])
+        log = make_log_lines(tmp("rs_%s.log" % name), msgs)
+        out = run_budget(log, [shard])
+        return out, table_cells(out)
+
+    one, rows = render("one", [
+        LOAD_PASS_MMAP,
+        'llama_memory_recurrent: size = 100.00 MiB',
+        'llama_memory_recurrent: CUDA0 RS buffer size = 100.00 MiB',
+        MODEL_LOADED,
+    ])
+    assert "RS Buffer" not in one, one
+    assert rows["RECURRENT STATE"]["Source"] == "log", one
+
+    two, rows = render("two", [
+        LOAD_PASS_MMAP,
+        'llama_memory_recurrent: size = 150.00 MiB',
+        'llama_memory_recurrent: CUDA0 RS buffer size = 100.00 MiB',
+        'llama_memory_recurrent: CPU RS buffer size = 50.00 MiB',
+        MODEL_LOADED,
+    ])
+    assert "  RS Buffer (CUDA0)" in two and "  RS Buffer (CPU)" in two, two
+    # with both buffers listed under it, the parent states no source: those rows
+    # are the records it sums
+    assert rows["RECURRENT STATE"]["Source"] == "", rows["RECURRENT STATE"]
+
+
+def test_rows_with_sub_rows_state_no_source():
+    """A root row whose figures sit in the rows under it names no source.
+
+    Its cells are those rows' cells added up, and each row under it says which
+    record it read, so a Source cell on the parent restates them - and a `log +
+     llama.cpp code` there would name sources for a figure that is nothing but its
+    children's arithmetic. A row that stays alone keeps its source: the fold
+    (one child that IS the whole row) leaves a leaf row, not a parent, and the
+     `TOTAL` row is not a category either, so it prints no Source cell at all.
+    """
+    facts = base_facts()
+    facts["kv_rows"] = [{"layers": 1, "k_quant": "f16", "v_quant": "f16",
+                         "size": 100.0, "v_mib": 0.0, "seqs": "1/1", "cells": 100000},
+                        {"layers": 1, "k_quant": "f16", "v_quant": "f16",
+                         "size": 50.0, "v_mib": 0.0, "seqs": "1/1", "cells": 100000}]
+    facts["kv_mib"] = 150.0
+    facts["kv_place"] = None
+    out = mb.build_table(facts, no_color=True)
+    rows = table_cells(out)
+    assert rows["KV CACHE"]["Source"] == "", rows["KV CACHE"]
+    assert rows["TENSORS"]["Source"] == "", rows["TENSORS"]
+    # the instances' own Source cells, which the root row no longer restates
+    for n in ("1 Layers (100K: f16)",):
+        assert rows[n]["Source"] == "log", (n, out)
+    # the rule over the whole frame: the rows printing no Source are exactly
+    # the root categories, plus TOTAL (not a category, so it names no source).
+    blank = sorted(n for n, r in rows.items() if r["Source"] == "")
+    roots = sorted(n for n, r in rows.items()
+                   if r["is_root"] or n == "TOTAL")
+    assert blank == roots, (blank, roots, out)
+
+
+def test_row_titles_spell_their_level():
+    """A root row's name is CAPITALIZED, a child's is Title Cased.
+
+    The caps are what tells a reader which level a row is when their eye skips
+    the indentation, so the two forms must stay distinct. An acronym is never
+    respelled at either level - `SSM Scratch`, `PLE`, `MTP`, `cuBLAS Workspaces`
+    keep their caps and `MoE` keeps its lower `o`, since respelling one spells
+    a different word - and a parenthetical quotes a record's own identifier
+    (`q8_0`, `CUDA0`), so it sits outside the rule. Walked over every log in
+    the logs directory, whose frames carry the odd titles no fixture builds
+    (`2ND MODEL`, `Engram`, `MTP`), and over the fold's promoted roots, which
+    only a one-child runtime block prints.
+    """
+    def parts(name):
+        """The words a title spells, excluding any parenthetical's contents."""
+        head = name.partition("(")[0]
+        for word in head.split():
+            for part in word.split("/"):
+                if any(c.isalpha() for c in part):  # `12` and `/` spell nothing
+                    yield part
+
+    def offenders(name, is_root):
+        bad = []
+        for part in parts(name):
+            if part in mb.MIXED_ACRONYMS:
+                continue  # a mixed-case acronym carries its own spelling
+            if part.isupper():
+                continue  # an all-caps acronym: `SSM`, `PLE`, `KV`, `RS`, `2ND`
+            if not is_root and part[0].isupper() and part[1:].islower():
+                continue  # a Title Cased word at the child level
+            bad.append(part)
+        return bad
+
+    def check_rows(all_rows, root_rows, where):
+        bad = [(r.name, offenders(r.name, r in root_rows))
+               for r in all_rows if r.name != "TOTAL" and offenders(r.name, r in root_rows)]
+        assert not bad, (where, bad)
+
+    def check_frame(out, where):
+        bad = [(n, offenders(n, r["is_root"]))
+               for n, r in table_cells(out).items() if offenders(n, r["is_root"])]
+        assert not bad, (where, bad, out)
+
+    # the fold's promoted roots: `cuBLAS WORKSPACES` where a fit record is absent,
+    # `COMPUTE BUFFER` where the log states no `CUDA : ARCHS` figure
+    facts = base_facts()
+    facts["cc"] = 12.0
+    facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)
+    all_rows, root_rows = mb.build_rows(facts)
+    assert any(r.name == "cuBLAS WORKSPACES" for r in root_rows)
+    check_rows(all_rows, root_rows, "a runtime block folded to the workspaces row")
+    facts = base_facts()
+    facts["fit_compute_dev"] = 300.0
+    facts["fit_compute_host"] = None
+    facts["ssm_bytes"] = 0
+    facts["cublas_bytes"] = 0
+    facts["cc"] = None
+    all_rows, root_rows = mb.build_rows(facts)
+    assert any(r.name == "COMPUTE BUFFER" for r in root_rows)
+    check_rows(all_rows, root_rows, "a runtime block folded to the fit row")
+    logs_dir, names = available_logs()
+    if not names:
+        raise Skip("no log in the logs directory (%s) to walk" % logs_dir)
+    rendered = []
+    for n in names:
+        # A log naming absolute paths needs no locator. A log whose shards this
+        # machine does not hold cannot yield a frame, so only that tool error
+        # is tolerated - anything else is a real failure and must fail the rule.
+        out, err, code = run_cli(os.path.join(logs_dir, n))
+        if code != 0:
+            reason = err.strip().splitlines()[0] if err.strip() else ""
+            assert "no model GGUF found" in reason, (n, err)
+            continue
+        check_frame(out, n)
+        rendered.append(n)
+    if not rendered:
+        raise Skip("no log in %s rendered a frame to walk (%s)" % (logs_dir, names))
+
+    # and the re-spelling the fold uses keeps the acronym exemption
+    assert mb.as_root("Compute Buffer") == "COMPUTE BUFFER"
+    assert mb.as_root("MoE CACHE") == "MoE CACHE"
+    assert mb.as_root("RS Buffer (CUDA0)") == "RS BUFFER (CUDA0)"
+
+
+def test_no_header_line_restates_the_table():
+    """The model's file, its size and its tensor count get one home each.
+
+    The GGUF block lists the file, its size and the log's own figures for it,
+    and the table's TENSORS row holds the same bytes; what the header keeps is
+    the AGREEMENT between the two sources. A frame that printed the figures
+    again in the header had four copies of one number and no extra claim.
+    """
+    a = make_gguf(tmp("home.gguf"),
+                  [("token_embd.weight", (1024, 1048576), I8, 0)])
+    log = make_log_lines(tmp("home.log"), [
+        "srv    load_model: local path '%s'" % a,
+        "llama_model_loader: loaded meta data with 3 key-value pairs "
+        "and 1 tensors from %s" % a,
+        'print_info: file size   = 1.00 GiB (8.00 BPW)',
+        'print_info: file type   = I8',
+        LOAD_PASS_MMAP,
+        MODEL_LOADED,
+    ])
+    out = run_budget(log, [])
+    for ln in out.splitlines():
+        assert not ln.startswith(("Model file:", "File:", "Tensors:")), ln
+    # the block states the file, the log's figures and the type it is quantised
+    # as; a source states no figure stays a dash, never 0.00
+    assert "home.gguf" in out and "(log: 1 tensors, 1.00 GiB)" in out, out
+    assert "model (1 file, I8):" in out, out
+    # no percentages, no warnings: the frame's cells are the only figures
+    # (the `parsed` line names a fraction, not a table figure)
+    assert not any("%" in ln for ln in out.splitlines()
+                   if not ln.strip().startswith("parsed")), out
+    assert not any("WARNING" in ln for ln in out.splitlines()), out
+
+
+def test_the_model_block_prints_only_a_log_disagreement():
+    """The model's log figures get one home: the block's own parenthetical.
+
+    The parenthetical's tensor count IS the block's record's count, and its
+    size is the same figure whenever the log's own `print_info: file size`
+    and the chosen pass's buffer totals round to the same GiB, so the block
+    restated both six lines away. A model whose two log records DISAGREE is
+    the case worth a line - the frame has to show the two figures a reader
+    would subtract - and a second model keeps its parenthetical, since the
+    model block's parenthetical sizes the model alone.
+    """
+    a = make_gguf(tmp("one.gguf"),
+                  [("token_embd.weight", (1024, 1048576), I8, 0)])
+    b = make_gguf(tmp("two.gguf"),
+                  [("output.weight", (1024, 1048576), I8, 0)])
+    out = run_budget(make_log_lines(tmp("agree.log"), [
+        "srv    load_model: local path '%s'" % a,
+        "llama_model_loader: loaded meta data with 3 key-value pairs and 1 tensors"
+        " from %s" % a,
+        'print_info: file size   = 1.00 GiB (8.00 BPW)',
+        "llama_model_loader: loaded meta data with 3 key-value pairs and 2 tensors"
+        " from %s" % b,
+        'print_info: file size   = 9.00 GiB (8.00 BPW)',
+        LOAD_PASS_MMAP,
+        'load_tensors: CUDA0 model buffer size =  1024.00 MiB',
+        MODEL_LOADED,
+    ]), [])
+    totals = [ln.strip() for ln in out.splitlines()
+              if ln.strip().startswith("total:")]
+    assert any(t.endswith("GiB") for t in totals), out  # the model's, bare
+    assert not any("1 tensors, 1.00 GiB" in t for t in totals), out
+    assert any("(log: 2 tensors, 9.00 GiB)" in t for t in totals), out
+    # the same model, two log records that do not agree on its size
+    out2 = run_budget(make_log_lines(tmp("gap.log"), [
+        "srv    load_model: local path '%s'" % a,
+        "llama_model_loader: loaded meta data with 3 key-value pairs and 1 tensors"
+        " from %s" % a,
+        'print_info: file size   = 5.00 GiB (8.00 BPW)',
+        LOAD_PASS_MMAP,
+        'load_tensors: CUDA0 model buffer size =  1024.00 MiB',
+        MODEL_LOADED,
+    ]), [])
+    assert any("log's own records disagree: 1 tensors, 5.00 GiB" in ln
+               for ln in out2.splitlines()), out2
+
+
+def test_the_footnote_explains_only_the_llama_cpp_source_rows_it_prints():
+    """A llama.cpp code figure has a footnote entry only when its row is in the frame.
+
+    The footnote's job is to say where a figure that no record states comes
+    from; an entry for a row the frame never printed sends the reader looking
+    for a number that is not there. SSM Scratch needs the GGUF header's ssm
+    fields, cuBLAS Workspaces the log's `CUDA : ARCHS`, and the output-layer
+    entry a placement the pass's records only reach through that step.
+    """
+    facts = base_facts()
+    all_rows, root_rows = mb.build_rows(facts)
+    assert not any("RUNTIME" in r.name for r in all_rows)
+    assert not any("cuBLAS" in r.name for r in all_rows)
+    out = mb.build_table(facts, no_color=True)
+    assert "(llama.cpp code)" not in out, out  # no llama.cpp code row, so no item
+    assert not any("state_size" in ln for ln in out.splitlines()), out
+
+    # with a CUDA arch in the log, the workspaces row appears - and only its entry
+    facts = base_facts()
+    facts["cc"] = 90.0
+    facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)
+    all_rows, root_rows = mb.build_rows(facts)
+    assert any(r.name == "cuBLAS WORKSPACES" for r in root_rows)
+    out2 = mb.build_table(facts, no_color=True)
+    lines = out2.splitlines()
+    idx = next(i for i, ln in enumerate(lines)
+               if ln.startswith(" - cuBLAS WORKSPACES (llama.cpp code): "))
+    entry = [lines[idx]]
+    for ln in lines[idx + 1:]:
+        if ln.startswith(" - ") or not ln.strip():
+            break
+        entry.append(ln)
+    joined = " ".join(entry)
+    assert "8 streams" in joined, out2
+    assert "32 MiB for CUDA ARCHS" in joined and "9000" in joined, out2  # names THIS log's figure
+    assert [ln for ln in out2.splitlines() if "maximum stream count" in ln], out2
+    assert not any("state_size" in ln for ln in out2.splitlines()), out2
+    assert not any("8 x 4" in ln for ln in out2.splitlines()), out2
+
+
+def test_the_footnote_lists_only_what_this_frame_prints():
+    """Each footnote item names a mark or figure in THIS frame, in reading order.
+
+    The footnote used to carry the same lines whatever the table showed, so a
+    reader met a mark explained in a frame that has no such mark, and had to
+    work out whether they were reading the wrong table. The items are also one
+    markdown list, ordered the way the reader meets them: the `<=` mark in a
+    cell, then the llama.cpp code figures in the order their rows print.
+    """
+    facts = base_facts()
+    facts["cc"] = None
+    facts["cublas_bytes"] = 0
+    facts["ssm_bytes"] = 0
+    out = mb.build_table(facts, no_color=True)
+    items = [ln for ln in out.splitlines() if ln.startswith(" - ")]
+    assert not items, out  # no marks, no derived rows: the list is empty
+
+    # a frame with both scratch rows: their items follow the rows' own order
+    facts = base_facts()
+    facts["ssm_bytes"] = 1_000_000_000
+    facts["cc"] = 12.0
+    facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)
+    all_rows, _root_rows = mb.build_rows(facts)
+    out2 = mb.build_table(facts, no_color=True)
+    items2 = [ln for ln in out2.splitlines()
+              if ln.startswith(" - ")]
+
+    def label(ln):
+        if ln.startswith(" - "):
+            return ln.split(" - ")[1].split(":")[0]
+        return ""
+    want = [r.name.strip() for r in all_rows
+           if r.name.strip() in ("SSM Scratch", "cuBLAS Workspaces")]
+    got = [label(ln) for ln in items2
+           if label(ln) in ("SSM Scratch (llama.cpp code)",
+                            "cuBLAS Workspaces (llama.cpp code)")]
+    assert want == ["SSM Scratch", "cuBLAS Workspaces"], (want, got, out2)
+    assert got == ["SSM Scratch (llama.cpp code)", "cuBLAS Workspaces (llama.cpp code)"], (got, out2)
+    # the marks come before the llama.cpp code figures: a reader meets them in the table
+    first_derived = next(i for i, ln in enumerate(items2) if "(llama.cpp code)" in ln)
+    assert all("llama.cpp code" not in ln for ln in items2[:first_derived]), items2
+    assert any("<= in a cell" in ln for ln in items2[:first_derived]), out2
+
+
+def test_the_other_row_names_its_unclassified_tensors():
+    """The unclassified bucket explains itself where its figure is printed."""
+    facts = base_facts()
+    facts["categories"] = {
+        "Other": {"count": 2, "total_bytes": int(1.00 * 1024**3) + int(0.012 * 1024**3),
+                  "device_bytes": 0, "host_bytes": 0,
+                  "disk_bytes": 0},
+    }
+    facts["tensors"] = {"total": int(1.00 * 1024**3) + int(0.012 * 1024**3),
+                       "dev": 0, "host": 0, "disk": 0, "count": 2}
+    out = mb.build_table(facts, no_color=True)
+    rows = table_cells(out)
+    assert rows["Other"]["Tensors"] == "2", out
+    assert rows["Other"]["Source"] == "GGUF + log", out
+    assert not any("WARNING" in ln for ln in out.splitlines()), out
+
+
+def test_cli_exit_codes():
+    """Bad input exits non-zero naming the problem; nothing about the input defaults."""
+    missing = tmp("nope.log")
+    _out, err, code = run_cli()
+    assert code == 1 and "no log given" in err, (code, err)
+    assert "a log path is required" in err, (code, err)  # names what is required
+    _out, err, code = run_cli("--frobnicator")
+    assert code == 2 and "unrecognized arguments" in err, (code, err)
+    _out, err, code = run_cli(missing)
+    assert code == 1 and "log file not found" in err, (code, err)
+    good = make_log_lines(tmp("good.log"),
+                          [MODEL_LOADED])
+    _out, err, code = run_cli(good, tmp("nope.gguf"))
+    assert code == 1 and "shard file not found" in err, (code, err)
+
+
+def test_read_only_contract():
+    """Reading the input files may not perturb them.
+
+    The budget table costs its numbers only while nothing it touches changes:
+    the GGUFs, the log and the scan's own mapping are all opened read-only.
+    Checked against the parse tree, so a comment explaining that llama.cpp opens
+    its own log with fopen(path, "w") passes while a Python open in write mode
+    would not. `check.py` is exempt on purpose: its goldens are writes, into the
+    directory its caller names.
+    """
+    allowed = {"argparse", "ctypes", "json", "math", "os", "re", "struct",
+               "sys", "time", "typing", "mmap",
+               # dataclasses builds the row value type: a name and a default,
+               # no file, no process, no socket - the same kind of import as
+               # `typing`, and here for `Row`, whose fields the tests read.
+               "dataclasses"}
+    forbidden_calls = {"system", "popen", "remove", "unlink", "rmdir", "makedirs",
+                       "mkdir", "rename", "symlink", "link", "chmod", "utime", "kill",
+                       "fsync", "ftruncate", "truncate", "urlopen", "Request",
+                       "HTTPConnection", "HTTPSConnection", "Popen", "check_output",
+                       "check_call", "run", "getoutput", "connect", "send", "recv"}
+    forbidden_names = {"O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND",
+                       "PROT_WRITE", "MAP_WRITE", "ACCESS_WRITE", "ACCESS_DEFAULT"}
+
+    src_name = "memory_budget.py"
+    src_text = open(os.path.join(HERE, src_name), "rb").read().decode()
+    problems = []
+    for node in ast.walk(ast.parse(src_text)):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".")[0] not in allowed:
+                    problems.append((node.lineno, "import " + alias.name))
+        elif isinstance(node, ast.ImportFrom):
+            if node.module and node.module.split(".")[0] not in allowed:
+                problems.append((node.lineno, "from " + node.module))
+        elif isinstance(node, ast.Call):
+            attr = getattr(node.func, "attr", None) or getattr(node.func, "id", None)
+            if attr in forbidden_calls:
+                problems.append((node.lineno, "call " + attr))
+            if attr == "open":
+                mode = None
+                if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
+                    mode = node.args[1].value
+                for kw in node.keywords:
+                    if kw.arg == "mode" and isinstance(kw.value, ast.Constant):
+                        mode = kw.value.value
+                if mode is not None and isinstance(mode, str) and any(c in mode for c in "wax+"):
+                    problems.append((node.lineno, "open mode %r" % mode))
+            if attr == "mmap" and isinstance(node.func, ast.Attribute) and \
+                    isinstance(node.func.value, ast.Name) and \
+                    node.func.value.id == "mmap":
+                # the scan boundary's mapping of the log: read-only, never the
+                # ACCESS_DEFAULT that would let a stray write through.
+                if "ACCESS_READ" not in ast.dump(node):
+                    problems.append((node.lineno, "mmap without ACCESS_READ"))
+        elif isinstance(node, ast.Attribute) and node.attr in forbidden_names:
+            problems.append((node.lineno, node.attr))
+    assert not problems, problems
+    assert "PROT_WRITE" not in src_text
+
+
+def make_plain_log(path, msgs, levels=None):
+    """Write plain-text log lines from the given msg strings.
+
+    Each line is `<timestamp> <level> <message>`, the default llama.cpp
+    log format. The timestamp is a dotted decimal, the level a single
+    char (I=info), and the message the source + content that the
+    JSONL record's `msg` field carries.
+    """
+    levels = levels or ["I"] * len(msgs)
+    with open(path, "w") as f:
+        for i, (m, lvl) in enumerate(zip(msgs, levels)):
+            f.write("0.00.%03d.%03d %s %s\n" % (i, i, lvl, m))
+    return path
+
+
+def test_plain_log_parses_the_same_facts():
+    """A plain-text log parses the same facts as its JSONL twin."""
+    log = tmp("plain.log")
+    msgs = [
+        'load_tensors: layer 0 assigned to device CUDA0',
+        'llama_kv_cache: size = 100.00 MiB ( 100 cells,  1 layers,  1/1 seqs), '
+        'K (f16): 50.00 MiB, V (f16): 50.00 MiB',
+        'llama_memory_recurrent: size = 50.00 MiB',
+        MODEL_LOADED,
+    ]
+    make_plain_log(log, msgs)
+    L = mb.scan_log(log)
+    assert L["log_facts"]["model_loaded"]
+    assert L["log_facts"]["load_modes"] == []
+    assert L["load_passes"][0]["kv"] is not None
+    assert L["load_passes"][0]["recurrent"] is not None
+
+
+def test_plain_fit_block_is_parsed():
+    """The multi-line fit breakdown block parses to the same rows as JSONL.
+
+    Uses the newer common_memory_breakdown_print format that the live
+    plain log emits: a header line plus device lines with | separators
+    and a trailing |.
+    """
+    log = tmp("plain_fit.log")
+    lines = [
+        "common_memory_breakdown_print: | memory breakdown [MiB] | total    free     self   model   context   compute    unaccounted |",
+        "common_memory_breakdown_print: |   - CUDA0 (RTX 5080)   | 15868 = 13696 + (11713 =  8089 +    3144 +     479) +       -9541 |",
+        "common_memory_breakdown_print: |   - Host               |                    540 =   265 +       0 +     275                |",
+        MODEL_LOADED,
+    ]
+    with open(log, "w") as f:
+        for i, l in enumerate(lines):
+            f.write("0.00.%03d.%03d I %s\n" % (i, i, l))
+    L = mb.scan_log(log)
+    assert L["log_facts"]["model_loaded"]
+    fit = L["log_facts"]["fit"]
+    assert fit is not None
+    assert len(fit["rows"]) == 2
+    cuda = fit["rows"][0]
+    assert cuda["kind"] == "device"
+    assert cuda["name"] == "CUDA0"
+    assert cuda["total"] == 15868
+    assert cuda["free"] == 13696
+    assert cuda["compute"] == 479.0
+    host = fit["rows"][1]
+    assert host["kind"] == "host"
+    assert host["name"] == "Host"
+    # a host row states no device total and has no free figure: its four numbers
+    # are `self = model + context + compute`, the same columns the JSONL twin
+    # gives a `kind: "host"` row, and `compute` is the figure the Compute Buffer
+    # row's RAM cell prints.
+    assert host["self"] == 540 and host["model"] == 265 and host["context"] == 0
+    assert host["compute"] == 275.0, host
+    assert "total" not in host and "free" not in host, host
+
+
+def test_plain_fit_block_old_format_is_parsed():
+    """The older fit memory breakdown: header with : separators still parses.
+
+    A Host line states `self = model + context + compute` and no device total
+    or free figure, so its four numbers add up (`1759 = 1084 + 300 + 375`).
+    Reading them as `total` / `free` / `context` / `unaccounted` instead loses
+    the `compute` column, which is the figure the Compute Buffer row's RAM cell
+    prints.
+    """
+    log = tmp("plain_fit_old.log")
+    lines = [
+        "fit memory breakdown:",
+        "  - CUDA0 (RTX 5080)  : 15868 = 13752 + (13092 = 12291 +  222 + 579) + -1023",
+        "  - Host             :  1759 =  1084 +   300 +   375",
+        MODEL_LOADED,
+    ]
+    with open(log, "w") as f:
+        for i, l in enumerate(lines):
+            f.write("0.00.%03d.%03d I %s\n" % (i, i, l))
+    L = mb.scan_log(log)
+    assert L["log_facts"]["model_loaded"]
+    fit = L["log_facts"]["fit"]
+    assert fit is not None
+    assert len(fit["rows"]) == 2
+    cuda = fit["rows"][0]
+    assert cuda["kind"] == "device"
+    assert cuda["name"] == "CUDA0"
+    assert cuda["total"] == 15868
+    assert cuda["free"] == 13752
+    assert cuda["compute"] == 579.0
+    host = fit["rows"][1]
+    assert host["kind"] == "host"
+    assert host["name"] == "Host"
+    assert host["self"] == 1759 and host["model"] == 1084 and host["context"] == 300
+    assert host["compute"] == 375.0, host
+    assert "total" not in host and "free" not in host, host
+
+
+def test_a_padded_fit_block_is_parsed():
+    """A newer build right-aligns the parenthesised figure; the needle reads it.
+
+    Its device line reads `( 8558 =  1264 +     267 +    7026)` - a space
+    between the `(` and the `self` value where the older build's digits touched
+    it. A needle insisting they touch matched no row of such a block, and the
+    block reader stops at the first line it does not recognise, so such a run
+    printed no `Compute Buffer` row at all: a parse gap dressed up as a
+    category the run never allocated. The figures are a real run's.
+    """
+    log = tmp("plain_fit_padded.log")
+    lines = [
+        "common_memory_breakdown_print: | memory breakdown [MiB] "
+        "| total    free     self   model   context   compute    unaccounted |",
+        "common_memory_breakdown_print: |   - CUDA0 (RTX 5080)   "
+        "| 15868 = 14324 + ( 8558 =  1264 +     267 +    7026) +       -7014 |",
+        "common_memory_breakdown_print: |   - Host               "
+        "|                  15625 = 15535 +       0 +      90                |",
+        MODEL_LOADED,
+    ]
+    with open(log, "w") as f:
+        for i, l in enumerate(lines):
+            f.write("0.00.%03d.%03d I %s\n" % (i, i, l))
+    fit = mb.scan_log(log)["log_facts"]["fit"]
+    assert fit is not None, "the padded block parsed as no record"
+    assert fit["unparsed_rows"] == 0, fit
+    assert len(fit["rows"]) == 2, fit
+    cuda, host = fit["rows"]
+    assert cuda["name"] == "CUDA0" and cuda["kind"] == "device"
+    assert cuda["total"] == 15868 and cuda["free"] == 14324
+    assert cuda["self"] == 8558 and cuda["model"] == 1264
+    assert cuda["context"] == 267 and cuda["compute"] == 7026.0, cuda
+    assert cuda["unaccounted"] == -7014, cuda
+    assert host["name"] == "Host" and host["compute"] == 90.0, host
+
+
+def test_an_unread_fit_row_prints_a_dash_naming_it():
+    """A row of an opened block the needles cannot read stays on the page.
+
+    The block reader used to stop at the first line it did not recognise, so
+    one column more in llama.cpp's device line took the whole `Compute Buffer`
+    row off the table with nothing to say why. Reading on and counting that
+    row keeps the figures the block does state, prints a dash for the one it
+    does not, and names the unread row in the Source cell.
+    """
+    shard = make_gguf(tmp("unread.gguf"),
+                      [("blk.0.ffn_down_exps.weight", (512, 1024), I8, 0)])
+    log = tmp("unread.log")
+    lines = [
+        LOAD_PASS_NONE,
+        "cmn  common_param: system_info: n_threads = 8 (n_threads_batch = 8) / 16 "
+        "| CUDA : ARCHS = 1200 | USE_GRAPHS = 1",
+        "common_memory_breakdown_print: | memory breakdown [MiB] "
+        "| total    free     self   model   context   compute    unaccounted |",
+        # four figures inside the parens where both needles spell three sums:
+        # neither reads this line, and the Host line under it still does.
+        "common_memory_breakdown_print: |   - CUDA0 (RTX 5080)   "
+        "| 15868 = 14324 + ( 8558 =  1264 +     267 +    7026 + 5) +       -7014 |",
+        "common_memory_breakdown_print: |   - Host               "
+        "|                  15625 = 15535 +       0 +      90                |",
+        MODEL_LOADED,
+    ]
+    with open(log, "w") as f:
+        for i, l in enumerate(lines):
+            f.write("0.00.%03d.%03d I %s\n" % (i, i, l))
+    fit = (mb.scan_log(log)["log_facts"]["fit"] or {})
+    assert fit.get("unparsed_rows") == 1, fit
+    assert len(fit.get("rows", [])) == 1, fit
+    out = run_budget(log, [shard])
+    row = table_cells(out)["Compute Buffer"]
+    assert row["Source"] == "log fit (1 row unread)", out
+    assert num(row, "VRAM GiB") is None, row  # the unread row's figure: a dash
+    host_mib = num(row, "RAM GiB")
+    assert host_mib is not None and abs(host_mib - 90.0 / 1024) < 0.005, row
+
+
+def test_a_plain_fit_block_hosts_its_compute_in_the_ram_cell():
+    """The plain block fills the same cells the JSONL twin does.
+
+    Its two line shapes are its two row kinds: a device line states
+    `total = free + (self = model + context + compute) + unaccounted`, a Host
+    line only `self = model + context + compute`. That last number is the host
+    row's `compute` - the figure the `Compute Buffer` row prints in its RAM
+    cell and adds into its Total - and reading the four numbers as the device
+    row's columns instead lost it, leaving the RAM cell a dash.
+    """
+    shard = make_gguf(tmp("plain_ram.gguf"),
+                      [("blk.0.ffn_down_exps.weight", (512, 1024), I8, 0)])
+    log = tmp("plain_ram.log")
+    lines = [
+        LOAD_PASS_NONE,
+        "cmn  common_param: system_info: n_threads = 8 (n_threads_batch = 8) / 16 "
+        "| CUDA : ARCHS = 1200 | USE_GRAPHS = 1",
+        'llama_kv_cache: size = 100.00 MiB ( 100 cells,  1 layers,  1/1 seqs),'
+        ' K (f16): 50.00 MiB, V (f16): 50.00 MiB',
+        "common_memory_breakdown_print: | memory breakdown [MiB] "
+        "| total    free     self   model   context   compute    unaccounted |",
+        "common_memory_breakdown_print: |   - CUDA0 (RTX 5080)   "
+        "| 15868 = 14007 + (10522 =  1264 +     267 +    8990) +       -8661 |",
+        "common_memory_breakdown_print: |   - Host               "
+        "|                  15625 = 15535 +       0 +      90                |",
+        MODEL_LOADED,
+    ]
+    with open(log, "w") as f:
+        for i, l in enumerate(lines):
+            f.write("0.00.%03d.%03d I %s\n" % (i, i, l))
+    out = run_budget(log, [shard])
+    fit = table_cells(out)["Compute Buffer"]
+    assert fit["Source"] == "log fit", out
+    for col, want in (("Total GiB", 8990.0 + 90.0), ("VRAM GiB", 8990.0),
+                      ("RAM GiB", 90.0)):
+        got = num(fit, col)
+        assert got is not None, (col, fit)
+        assert abs(got - want / 1024) < 0.005, (col, fit)
+
+
+def test_a_quoted_fit_block_in_prompt_text_opens_no_block():
+    """Prompt text that quotes a fit block is not one.
+
+    A verbose log echoes the conversation the server is serving, and that
+    conversation quotes whole fit blocks - the header line and all - as escaped
+    `\\n` inside one JSON line. The block needle is anchored at the msg start,
+    so a quoted header opens no block and the quoted figures reach no cell.
+    """
+    shard = make_gguf(tmp("quoted.gguf"),
+                      [("blk.0.ffn_down_exps.weight", (512, 1024), I8, 0)])
+    log = tmp("quoted.log")
+    lines = [
+        ('Parsed message: {"role":"assistant","content":'
+         '"the log has a block:\\n'
+         'common_memory_breakdown_print: | memory breakdown [MiB] '
+         '| total free self model context compute unaccounted |\\n'
+         'common_memory_breakdown_print: |   - Host               '
+         '| 999999 = 1 + 2 + 999999                |"}'),
+        "cmn  common_param: system_info: n_threads = 8 (n_threads_batch = 8) / 16 "
+        "| CUDA : ARCHS = 1200 | USE_GRAPHS = 1",
+        "common_memory_breakdown_print: | memory breakdown [MiB] "
+        "| total    free     self   model   context   compute    unaccounted |",
+        "common_memory_breakdown_print: |   - CUDA0 (RTX 5080)   "
+        "| 15868 = 14007 + (10522 =  1264 +     267 +    8990) +       -8661 |",
+        "common_memory_breakdown_print: |   - Host               "
+        "|                  15625 = 15535 +       0 +      90                |",
+        MODEL_LOADED,
+    ]
+    with open(log, "w") as f:
+        for i, l in enumerate(lines):
+            f.write("%03d.00.%03d.%03d D %s\n" % (i, i, i, l))
+    out = run_budget(log, [shard])
+    assert "999999" not in out, out
+    fit = table_cells(out)["Compute Buffer"]
+    host_mib = num(fit, "RAM GiB")
+    assert host_mib is not None, fit  # a quoted block would leave it a dash
+    assert abs(host_mib - 90.0 / 1024) < 0.005, fit
+
+
+def test_build_table_from_facts():
+    """build_table returns the printed table text from a facts dict, no log needed.
+
+    A small facts dict exercises the TENSORS, KV CACHE, RECURRENT STATE, and
+    RUNTIME blocks plus the TOTAL row and the footnote; the returned
+    text carries the `<=` mark on the two scratch cells and names the sources.
+    """
+    facts = {
+        "categories": {"q8_0": {"count": 10, "total_bytes": 1_000_000_000,
+                                "device_bytes": 500_000_000, "host_bytes": 0,
+                                "disk_bytes": 500_000_000}},
+        "tensors": {"total": 1_000_000_000, "dev": 500_000_000, "host": 0,
+                   "disk": 500_000_000, "count": 10},
+        "kv_rows": [{"layers": 32, "k_quant": "q8_0", "v_quant": "q4_0",
+                    "size": 100.0, "v_mib": 50.0, "seqs": "1/1", "cells": 100000}],
+        "kv_mib": 100.0, "kv_place": "device",
+        "rot_mib": 0.0,
+        "recur_mib": 50.0, "recur_place": "device",
+        "fit_compute_dev": 100.0, "fit_compute_host": 50.0, "fit_unread_rows": 0,
+        "compute_rows": [], "nextn_mib": None, "nextn_place": None,
+        "moe": None,
+        "proj_total_mib": None, "proj_model_mib": None,
+        "proj_compute_mib": None, "proj_place": "device",
+        "proj_tensors": {},
+        "draft_bytes": 0, "draft_tensors": {},
+        "lora_bytes": None, "lora_tensors": {},
+        "lora_buf": [], "lora_count": None,
+        "ssm_bytes": 1_000_000_000, "cublas_bytes": 256_000_000,
+        "cc": 12.0,
+        "chosen_pass": {"mtmd_nt": None, "rotation": [], "rs_buffer": [],
+                  "draft_ctx": False},
+        "log_facts": {"draft_ctx": False},
+    }
+    text = mb.build_table(facts, no_color=True)
+
+    # The header line
+    assert "Category" in text
+    assert "Tensors" in text
+    assert "Total GiB" in text
+
+    # TENSORS root row and its child
+    assert "TENSORS" in text
+    assert "  q8_0" in text
+
+    # KV CACHE with its instance row
+    assert "KV CACHE" in text
+    assert "32 Layers (100K: q8_0/q4_0)" in text
+
+    # RECURRENT STATE
+    assert "RECURRENT STATE" in text
+
+    # RUNTIME with its children
+    assert "RUNTIME" in text
+    assert "  Compute Buffer" in text
+    assert "  SSM Scratch" in text
+    assert "  cuBLAS Workspaces" in text
+
+    # The TOTAL row
+    assert "TOTAL" in text
+
+    # The `<=` mark on the SSM and cuBLAS cells
+    assert "<=0.93" in text  # SSM: 1_000_000_000 bytes ≈ 0.93 GiB
+    assert "<=0.24" in text  # cuBLAS: 256_000_000 bytes ≈ 0.24 GiB
+
+    # The footnote
+    assert "How to read the table:" in text
+    assert "<= in a cell" in text
+    assert "SSM Scratch" in text
+    assert "cuBLAS Workspaces" in text
+    # The SSM footnote names the GGUF header's inputs
+    assert "ssm.state_size" in text
+    # The cuBLAS footnote names this log's own CUDA ARCHS figure
+    assert "CUDA ARCHS" in text
+
+
+def _color_facts():
+    """A facts dict with three TENSORS categories of different sizes, so the
+    gradient has a min, a median, and a max to colour."""
+    f = base_facts()
+    f["categories"] = {
+        "Small": {"count": 1, "total_bytes": 268435456,   # 0.25 GiB
+                  "device_bytes": 268435456, "host_bytes": 0,
+                  "disk_bytes": 0},
+        "Mid":   {"count": 1, "total_bytes": 536870912,   # 0.50 GiB
+                  "device_bytes": 0, "host_bytes": 536870912,
+                  "disk_bytes": 0},
+        "Large": {"count": 1, "total_bytes": 1073741824,  # 1.00 GiB
+                  "device_bytes": 0, "host_bytes": 0,
+                  "disk_bytes": 1073741824},
+    }
+    f["tensors"] = {"total": 1879008192, "dev": 268435456,
+                   "host": 536870912, "disk": 1073741824, "count": 3}
+    return f
+
+
+def test_color_gradient_applies_per_column():
+    """Each GiB column is coloured by the fraction of the column's TOTAL
+    that each row occupies: 100% is red, 0% is green. Every row (root
+    and child) is coloured; a parent's fraction is the sum of its
+    children's, so the percentages add up."""
+    f = _color_facts()
+    out = mb.build_table(f, no_color=False)
+    ansi = re.findall(r"\x1b\[[0-9;]*m", out)
+    assert ansi, "no ANSI codes in the colored output"
+    # The TOTAL row must not be coloured: strip it and check the rest.
+    lines = out.splitlines()
+    total_idx = next(i for i, ln in enumerate(lines) if ln.startswith("TOTAL"))
+    total_line = lines[total_idx]
+    assert "\x1b[" not in total_line, ("the TOTAL row carries a colour",
+                                       total_line)
+    # Root rows carry a colour; children do too.
+    tensors_line = next(ln for ln in lines if ln.startswith("TENSORS"))
+    assert "\x1b[" in tensors_line, ("the TENSORS root row is not coloured",
+                                     tensors_line)
+    small_line = next(ln for ln in lines if "Small" in ln)
+    assert "\x1b[" in small_line, ("a child row is not coloured",
+                                   small_line)
+    # The TENSORS root row is the largest Total: it should be red
+    # (PALETTE[0], \x1b[38;5;196m) or close to it.
+    assert "\x1b[38;5;196m" in tensors_line \
+        or "\x1b[38;5;200m" in tensors_line, \
+        ("the TENSORS root row is not red", tensors_line)
+
+
+def test_color_excludes_total_and_dashes():
+    """The TOTAL row and every dash carry no ANSI code at all."""
+    f = _color_facts()
+    out = mb.build_table(f, no_color=False)
+    lines = out.splitlines()
+    total_idx = next(i for i, ln in enumerate(lines) if ln.startswith("TOTAL"))
+    assert "\x1b[" not in lines[total_idx], ("TOTAL row is coloured",
+                                               lines[total_idx])
+    # Dashes: find a row that has a dash in a GiB column and confirm
+    # the dash itself is not coloured.
+    for ln in lines:
+        if "\x1b[" in ln:
+            # Every coloured line must have its colour only on a numeric cell,
+            # never on a dash.
+            for m in re.finditer(r"\x1b\[[0-9;]*m", ln):
+                after = ln[m.end():m.end() + 1]
+                assert after != "-", ("a dash is coloured", ln)
+
+
+def test_no_color_flag_strips_ansi():
+    """With no_color=True the output carries no ANSI escape at all."""
+    f = _color_facts()
+    out = mb.build_table(f, no_color=True)
+    assert "\x1b[" not in out, ("no_color=True still carries ANSI",
+                                out[:200])
+    # And the numbers are still there, just uncoloured.
+    assert "0.25" in out and "0.50" in out and "1.00" in out
+
+
+def test_field_value_types():
+    """_read_field_value parses every scalar type the GGUF spec defines."""
+    buf = bytearray(64)
+    # UINT8
+    buf[0] = 42
+    val, off = gr._read_field_value(buf, 0, gr.UINT8)
+    assert val == 42 and off == 1
+    # INT8
+    struct.pack_into("<b", buf, 1, -42)
+    val, off = gr._read_field_value(buf, 1, gr.INT8)
+    assert val == -42 and off == 2
+    # UINT16
+    struct.pack_into("<H", buf, 2, 1234)
+    val, off = gr._read_field_value(buf, 2, gr.UINT16)
+    assert val == 1234 and off == 4
+    # INT16
+    struct.pack_into("<h", buf, 4, -1234)
+    val, off = gr._read_field_value(buf, 4, gr.INT16)
+    assert val == -1234 and off == 6
+    # UINT32
+    struct.pack_into("<I", buf, 6, 123456)
+    val, off = gr._read_field_value(buf, 6, gr.UINT32)
+    assert val == 123456 and off == 10
+    # INT32
+    struct.pack_into("<i", buf, 10, -123456)
+    val, off = gr._read_field_value(buf, 10, gr.INT32)
+    assert val == -123456 and off == 14
+    # FLOAT32
+    struct.pack_into("<f", buf, 14, 3.14)
+    val, off = gr._read_field_value(buf, 14, gr.FLOAT32)
+    assert abs(val - 3.14) < 1e-6 and off == 18  # type: ignore[operator]
+    # BOOL
+    buf[18] = 1
+    val, off = gr._read_field_value(buf, 18, gr.BOOL)
+    assert val is True and off == 19
+    # UINT64
+    struct.pack_into("<Q", buf, 19, 2 ** 40)
+    val, off = gr._read_field_value(buf, 19, gr.UINT64)
+    assert val == 2 ** 40 and off == 27
+    # INT64
+    struct.pack_into("<q", buf, 27, -(2 ** 40))
+    val, off = gr._read_field_value(buf, 27, gr.INT64)
+    assert val == -(2 ** 40) and off == 35
+    # FLOAT64
+    struct.pack_into("<d", buf, 35, 2.71)
+    val, off = gr._read_field_value(buf, 35, gr.FLOAT64)
+    assert abs(val - 2.71) < 1e-10 and off == 43  # type: ignore[operator]
+
+
+def test_field_value_array():
+    """_read_field_value parses an ARRAY of sub-values."""
+    buf = bytearray(64)
+    struct.pack_into("<I", buf, 0, gr.UINT32)  # sub-type
+    struct.pack_into("<Q", buf, 4, 3)  # count
+    struct.pack_into("<I", buf, 12, 100)
+    struct.pack_into("<I", buf, 16, 200)
+    struct.pack_into("<I", buf, 20, 300)
+    val, off = gr._read_field_value(buf, 0, gr.ARRAY)
+    assert val == [100, 200, 300] and off == 24
+
+
+def test_field_value_errors():
+    """_read_field_value raises on unknown types and oversized values."""
+    buf = bytearray(64)
+    # Unknown type
+    buf[0] = 99
+    try:
+        gr._read_field_value(buf, 0, 99)
+        assert False, "unknown type did not raise"
+    except ValueError:
+        pass
+    # ARRAY with oversized count
+    struct.pack_into("<I", buf, 0, gr.UINT32)
+    struct.pack_into("<Q", buf, 4, 1024 * 1024 * 1024 + 1)
+    try:
+        gr._read_field_value(buf, 0, gr.ARRAY)
+        assert False, "oversized array did not raise"
+    except ValueError:
+        pass
+
+
+def test_read_string_oversized():
+    """_read_string raises when the declared length exceeds the limit."""
+    buf = bytearray(64)
+    struct.pack_into("<Q", buf, 0, 1024 * 1024 * 1024 + 1)
+    try:
+        gr._read_string(buf, 0)
+        assert False, "oversized string did not raise"
+    except ValueError as e:
+        assert "exceeds limit" in str(e), f"unexpected message: {e}"
+
+
+def test_parse_gguf_empty_file():
+    """parse_gguf_header raises on an empty file."""
+    p = tmp("empty.gguf")
+    with open(p, "wb") as f:
+        f.write(b"")
+    try:
+        gr.parse_gguf_header(p)
+        assert False, "empty file did not raise"
+    except ValueError as e:
+        assert "empty" in str(e).lower(), f"unexpected message: {e}"
+
+
+def test_parse_gguf_bad_magic():
+    """_parse_gguf_buffer raises on a bad magic number."""
+    buf = bytearray(64)
+    struct.pack_into("<I", buf, 0, 0xDEAD)
+    try:
+        gr._parse_gguf_buffer(buf)
+        assert False, "bad magic did not raise"
+    except ValueError:
+        pass
+
+
+def test_parse_gguf_bad_version():
+    """_parse_gguf_buffer raises on an unsupported version."""
+    buf = bytearray(64)
+    struct.pack_into("<I", buf, 0, gr.GGUF_MAGIC)
+    struct.pack_into("<I", buf, 4, 1)
+    try:
+        gr._parse_gguf_buffer(buf)
+        assert False, "bad version did not raise"
+    except ValueError:
+        pass
+
+
+def test_parse_gguf_padding():
+    """_parse_gguf_buffer applies alignment padding before data_offset."""
+    # A minimal GGUF with one KV field and zero tensors, alignment 8.
+    buf = bytearray(256)
+    struct.pack_into("<I", buf, 0, gr.GGUF_MAGIC)
+    struct.pack_into("<I", buf, 4, 2)  # version 2
+    struct.pack_into("<Q", buf, 8, 0)  # tensor_count
+    struct.pack_into("<Q", buf, 16, 1)  # kv_count
+    # KV field: key="general.alignment", value=8 (UINT32)
+    key = b"general.alignment"
+    struct.pack_into("<Q", buf, 24, len(key))
+    buf[32:32 + len(key)] = key
+    struct.pack_into("<I", buf, 32 + len(key), gr.UINT32)
+    struct.pack_into("<I", buf, 36 + len(key), 8)
+    result = gr._parse_gguf_buffer(buf)
+    assert result["alignment"] == 8
+    # data_offset must be a multiple of alignment
+    assert result["data_offset"] % 8 == 0
+
+
+def test_locate_gguf_split_not_found():
+    """locate_gguf_split returns None when the file is not there."""
+    assert gr.locate_gguf_split("/nonexistent/path.gguf") is None
+    assert gr.locate_gguf_split("") is None
+
+
+def test_locate_gguf_split_single_file():
+    """locate_gguf_split returns one entry for a non-split file."""
+    p = tmp("single.gguf")
+    with open(p, "wb") as f:
+        f.write(b"")
+    result = gr.locate_gguf_split(p)
+    assert result == [(p, "single.gguf")]
+
+
+def test_locate_gguf_split_multi_file():
+    """locate_gguf_split collects siblings of a split model."""
+    d = WORK.name
+    for i in range(3):
+        p = os.path.join(d, "model-0000%d-of-00003.gguf" % i)
+        with open(p, "wb") as f:
+            f.write(b"")
+    result = gr.locate_gguf_split(os.path.join(d, "model-00001-of-00003.gguf"))
+    assert len(result) == 3  # type: ignore[argument]
+    names = [n for _p, n in result]  # type: ignore[operator]
+    assert names == ["model-00000-of-00003.gguf",
+                     "model-00001-of-00003.gguf",
+                     "model-00002-of-00003.gguf"]
+
+
+def test_every_rows_total_equals_vram_plus_ram_plus_disk():
+    """For every row, Total GiB = VRAM GiB + RAM GiB + DISK GiB.
+
+    A dash is a zero, and a `<=` mark is read off the cell. The equality
+    holds within a cent: a parent's cells are its children's bytes summed
+    once, so its Total can print a cent above or below the sum of its
+    own column cells.
+    """
+    GiB = 1024 ** 3
+    facts = base_facts()
+    facts["categories"] = {
+        "Attention": {"count": 1, "total_bytes": GiB,
+                      "device_bytes": GiB, "host_bytes": 0, "disk_bytes": 0},
+        "Dense FFN": {"count": 1, "total_bytes": GiB,
+                      "device_bytes": 0, "host_bytes": GiB, "disk_bytes": 0},
+        "Output": {"count": 1, "total_bytes": GiB,
+                  "device_bytes": 0, "host_bytes": 0, "disk_bytes": GiB},
+    }
+    facts["tensors"] = {"total": 3 * GiB, "dev": GiB, "host": GiB,
+                       "disk": GiB, "count": 3}
+    facts["kv_rows"] = [{"layers": 1, "k_quant": "f16", "v_quant": "f16",
+                         "size": 1000.0, "v_mib": 0.0, "seqs": "1/1", "cells": 100000}]
+    facts["kv_mib"] = 1000.0
+    facts["kv_place"] = "device"
+    facts["rot_mib"] = 0.0
+    facts["recur_mib"] = 500.0
+    facts["recur_place"] = "host"
+    facts["fit_compute_dev"] = 700.0
+    facts["fit_compute_host"] = 200.0
+    facts["moe"] = None
+    facts["cc"] = None
+    # A LoRA adapter: its Total is the file bytes, and its VRAM cell is the
+    # buffer record's MiB — the equality holds only when the record lands.
+    facts["lora_bytes"] = 304 * 1024 * 1024
+    facts["lora_tensors"] = {}
+    facts["lora_buf"] = [("CUDA0", 304.0)]
+    facts["lora_count"] = 512
+    out = mb.build_table(facts, no_color=True)
+    rows = table_cells(out)
+    for name, row in rows.items():
+        total = num(row, "Total GiB")
+        vram = num(row, "VRAM GiB")
+        ram = num(row, "RAM GiB")
+        disk = num(row, "DISK GiB")
+        if total is None:
+            continue  # a dash Total: the row has no figure to check
+        vram = 0.0 if vram is None else vram
+        ram = 0.0 if ram is None else ram
+        disk = 0.0 if disk is None else disk
+        assert abs(total - (vram + ram + disk)) <= 0.02, \
+               (name, total, vram, ram, disk, row)
+
+
+def test_lora_block_prints_its_own_total():
+    """A log that loads a LoRA adapter prints a lora block with its own total.
+
+    The LoRA is neither a model nor a projector: its tensors never join a
+    model's categories, so it gets its own header block and its own total,
+    keyed to the `loading lora adapter from` record.
+    """
+    model = make_gguf(tmp("lora_model.gguf"),
+                      [("blk.0.ffn_down.weight", (512, 1048576), I8, 0)])  # 0.50 GiB
+    lora = make_gguf(tmp("lora_adp.gguf"),
+                     [("blk.0.attn_q.lora_a", (256, 1048576), I8, 0),
+                      ("blk.0.attn_q.lora_b", (256, 1048576), I8, 0),
+                      ("blk.0.attn_v.lora_a", (256, 1048576), I8, 0),
+                      ("blk.0.attn_v.lora_b", (256, 1048576), I8, 0)])
+    lora = _pad_gguf(lora, 304 * 1024 * 1024)  # 304.00 MiB, the adapter's size
+    log = make_log_lines(tmp("lora.log"), [
+        "srv    load_model: local path '%s'" % model,
+        "llama_model_loader: loaded meta data with 5 key-value pairs and 1 tensors from %s" % model,
+        'print_info: file size   = 0.50 GiB (8.00 BPW)',
+        'print_info: file type   = I8',
+        LOAD_PASS_MMAP,
+        "llama_adapter_lora_init: loading lora adapter from '%s'" % lora,
+        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_q.lora_a' -> 'CUDA0'",
+        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_q.lora_b' -> 'CUDA0'",
+        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_v.lora_a' -> 'CUDA0'",
+        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_v.lora_b' -> 'CUDA0'",
+        "llama_adapter_lora_init_impl:      CUDA0 LoRA buffer size =   304.00 MiB",
+        "llama_adapter_lora_init_impl: loaded 4 tensors from lora file",
+        MODEL_LOADED,
+    ])
+    out = run_budget(log, [])
+    lines = out.splitlines()
+    # the lora block names itself on its own line
+    assert any(l.startswith("  lora (1 file):") for l in lines), out
+    # and its total states the lora file's bytes, not the model's
+    a_block = [l for l in lines if l.strip().startswith("total:")]
+    assert any("0.30 GiB" in l and "4 tensors, 304.00 MiB" in l for l in a_block), out
+    assert not any("0.80 GiB" in l for l in lines), \
+        "the lora was added into the model's total:\n%s" % out
+
+
+def test_lora_row_not_folded_into_tensors():
+    """The LoRA adapter is its own root row, not part of TENSORS.
+
+    Its tensors never join a model's categories, so the TENSORS row holds
+    the model's bytes only, and the LoRA prints as a separate root row
+    with its own total.
+    """
+    model = make_gguf(tmp("lora2_model.gguf"),
+                      [("blk.0.ffn_down.weight", (512, 1048576), I8, 0)])  # 0.50 GiB
+    lora = make_gguf(tmp("lora2_adp.gguf"),
+                     [("blk.0.attn_q.lora_a", (256, 1048576), I8, 0),
+                      ("blk.0.attn_q.lora_b", (256, 1048576), I8, 0),
+                      ("blk.0.attn_v.lora_a", (256, 1048576), I8, 0),
+                      ("blk.0.attn_v.lora_b", (256, 1048576), I8, 0)])
+    lora = _pad_gguf(lora, 304 * 1024 * 1024)  # 304.00 MiB, the adapter's size
+    log = make_log_lines(tmp("lora2.log"), [
+        "srv    load_model: local path '%s'" % model,
+        "llama_model_loader: loaded meta data with 5 key-value pairs and 1 tensors from %s" % model,
+        'print_info: file size   = 0.50 GiB (8.00 BPW)',
+        'print_info: file type   = I8',
+        LOAD_PASS_MMAP,
+        "llama_adapter_lora_init: loading lora adapter from '%s'" % lora,
+        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_q.lora_a' -> 'CUDA0'",
+        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_q.lora_b' -> 'CUDA0'",
+        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_v.lora_a' -> 'CUDA0'",
+        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_v.lora_b' -> 'CUDA0'",
+        "llama_adapter_lora_init_impl:      CUDA0 LoRA buffer size =   304.00 MiB",
+        "llama_adapter_lora_init_impl: loaded 4 tensors from lora file",
+        MODEL_LOADED,
+    ])
+    out = run_budget(log, [])
+    rows = table_cells(out)
+    # the model's TENSORS row holds the model's bytes only
+    assert rows["TENSORS"]["Tensors"] == "1", out
+    assert num(rows["TENSORS"], "Total GiB") == 0.50, out
+    # the LoRA is its own root row, with its own total
+    assert "LoRA ADAPTER" in rows, list(rows)
+    assert num(rows["LoRA ADAPTER"], "Total GiB") == 0.30, out
+    # and the TOTAL row sums both
+    assert num(rows["TOTAL"], "Total GiB") == 0.80, out
+
+
+def test_lora_placement_from_records():
+    """The LoRA's VRAM figure comes from the log's buffer-size record.
+
+    The `CUDA0 LoRA buffer size` record states the bytes on the device;
+    the per-tensor `lora for` records confirm the device. A CPU variant
+    would print `CPU LoRA buffer size` and land in the DISK column.
+    """
+    model = make_gguf(tmp("lora3_model.gguf"),
+                      [("blk.0.ffn_down.weight", (512, 1048576), I8, 0)])  # 0.50 GiB
+    lora = make_gguf(tmp("lora3_adp.gguf"),
+                     [("blk.0.attn_q.lora_a", (256, 1048576), I8, 0),
+                      ("blk.0.attn_q.lora_b", (256, 1048576), I8, 0),
+                      ("blk.0.attn_v.lora_a", (256, 1048576), I8, 0),
+                      ("blk.0.attn_v.lora_b", (256, 1048576), I8, 0)])
+    lora = _pad_gguf(lora, 304 * 1024 * 1024)  # 304.00 MiB, the adapter's size
+    log = make_log_lines(tmp("lora3.log"), [
+        "srv    load_model: local path '%s'" % model,
+        "llama_model_loader: loaded meta data with 5 key-value pairs and 1 tensors from %s" % model,
+        'print_info: file size   = 0.50 GiB (8.00 BPW)',
+        'print_info: file type   = I8',
+        LOAD_PASS_MMAP,
+        "llama_adapter_lora_init: loading lora adapter from '%s'" % lora,
+        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_q.lora_a' -> 'CUDA0'",
+        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_q.lora_b' -> 'CUDA0'",
+        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_v.lora_a' -> 'CUDA0'",
+        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_v.lora_b' -> 'CUDA0'",
+        "llama_adapter_lora_init_impl:      CUDA0 LoRA buffer size =   304.00 MiB",
+        "llama_adapter_lora_init_impl: loaded 4 tensors from lora file",
+        MODEL_LOADED,
+    ])
+    out = run_budget(log, [])
+    rows = table_cells(out)
+    # the LoRA's VRAM cell holds the buffer-size figure
+    assert num(rows["LoRA ADAPTER"], "VRAM GiB") == 0.30, out
+    # and its RAM and DISK cells are dashes
+    assert rows["LoRA ADAPTER"]["RAM GiB"] == "-", out
+    assert rows["LoRA ADAPTER"]["DISK GiB"] == "-", out
+
+
+def test_lora_no_max_mark_no_footnote():
+    """The LoRA row carries no `<=` mark and raises no footnote item.
+
+    Its figure is a record's figure, not a static maximum, so no `<=`
+    mark appears on its cells and no footnote item explains it.
+    """
+    model = make_gguf(tmp("lora4_model.gguf"),
+                      [("blk.0.ffn_down.weight", (512, 1048576), I8, 0)])  # 0.50 GiB
+    lora = make_gguf(tmp("lora4_adp.gguf"),
+                     [("blk.0.attn_q.lora_a", (256, 1048576), I8, 0),
+                      ("blk.0.attn_q.lora_b", (256, 1048576), I8, 0),
+                      ("blk.0.attn_v.lora_a", (256, 1048576), I8, 0),
+                      ("blk.0.attn_v.lora_b", (256, 1048576), I8, 0)])
+    lora = _pad_gguf(lora, 304 * 1024 * 1024)  # 304.00 MiB, the adapter's size
+    log = make_log_lines(tmp("lora4.log"), [
+        "srv    load_model: local path '%s'" % model,
+        "llama_model_loader: loaded meta data with 5 key-value pairs and 1 tensors from %s" % model,
+        'print_info: file size   = 0.50 GiB (8.00 BPW)',
+        'print_info: file type   = I8',
+        LOAD_PASS_MMAP,
+        "llama_adapter_lora_init: loading lora adapter from '%s'" % lora,
+        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_q.lora_a' -> 'CUDA0'",
+        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_q.lora_b' -> 'CUDA0'",
+        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_v.lora_a' -> 'CUDA0'",
+        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_v.lora_b' -> 'CUDA0'",
+        "llama_adapter_lora_init_impl:      CUDA0 LoRA buffer size =   304.00 MiB",
+        "llama_adapter_lora_init_impl: loaded 4 tensors from lora file",
+        MODEL_LOADED,
+    ])
+    out = run_budget(log, [])
+    rows = table_cells(out)
+    # no `<=` mark on the LoRA's cells
+    for col in ("Total GiB", "VRAM GiB", "RAM GiB", "DISK GiB"):
+        assert not rows["LoRA ADAPTER"][col].startswith("<="), \
+               (col, rows["LoRA ADAPTER"][col], out)
+    # and no footnote item names the LoRA
+    assert "LoRA" not in out.split("How to read the table:")[1] \
+        if "How to read the table:" in out else True, out
+
+
+def test_no_lora_prints_no_lora_row():
+    """A log without a LoRA adapter prints no LoRA row.
+
+    The LoRA block and row appear only when the log's records name a
+    LoRA file; a log that loads no adapter prints neither.
+    """
+    model = make_gguf(tmp("nolora_model.gguf"),
+                      [("blk.0.ffn_down.weight", (512, 1048576), I8, 0)])  # 0.50 GiB
+    log = make_log_lines(tmp("nolora.log"), [
+        "srv    load_model: local path '%s'" % model,
+        "llama_model_loader: loaded meta data with 5 key-value pairs and 1 tensors from %s" % model,
+        'print_info: file size   = 0.50 GiB (8.00 BPW)',
+        'print_info: file type   = I8',
+        LOAD_PASS_MMAP,
+        MODEL_LOADED,
+    ])
+    out = run_budget(log, [])
+    lines = out.splitlines()
+    # no lora block and no LoRA row
+    assert not any(l.startswith("  lora (") for l in lines), out
+    rows = table_cells(out)
+    assert "LoRA ADAPTER" not in rows, list(rows)
+
+
+if __name__ == "__main__":
+    names = [n for n in list(globals())
+             if n.startswith("test_") and callable(globals()[n])]
+    width = max(len(n) for n in names)
+    failed = []
+    skipped = 0
+    total_time = 0.0
+    for name in names:
+        t0 = time.perf_counter()
+        try:
+            globals()[name]()
+        except Skip as why:
+            elapsed = time.perf_counter() - t0
+            total_time += elapsed
+            skipped += 1
+            print("%-*s: %-4s %5.2fs  (%s)" % (width, name, "SKIP", elapsed, why))
+        except Exception as exc:
+            elapsed = time.perf_counter() - t0
+            total_time += elapsed
+            failed.append(name)
+            traceback.print_exc()
+            print("%-*s: %-4s %5.2fs  (%s: %s)" % (width, name, "FAIL", elapsed, type(exc).__name__, exc))
+        else:
+            elapsed = time.perf_counter() - t0
+            total_time += elapsed
+            print("%-*s: %-4s %5.2fs" % (width, name, "OK", elapsed))
+    if failed:
+        print("FAIL (%d of %d tests): %s  %5.2fs" % (len(failed), len(names),
+                                                      ", ".join(failed), total_time))
+        raise SystemExit(1)
+    print("OK  (%d tests%s)  %5.2fs" % (len(names),
+                                       "" if not skipped else ", %d skipped" % skipped,
+                                       total_time))

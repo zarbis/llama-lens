@@ -1,0 +1,24 @@
+# ruff.toml - the lint step's rules for this project's modules.
+#
+# The selection is the small set the code already complies with: pyflakes
+# (F), the warning group (W), blank-line style (E3), continuation-line
+# indentation (E1), whitespace (E2), miscellaneous (E9), import placement
+# (E4), statement style (E7), and import sorting (I001). The style groups
+# that fight this code's own conventions are not selected: the module's
+# prose docstring is its manual (no line-length rule), `%`-formatting is the
+# house style (no UP031), and wrapped adjacent string literals are how the
+# long cells are written (no ISC004).
+#
+# Two E7 rules are ignored, each because the house style is the finding:
+# `l` is how a line is named inside the comprehensions (E741), and the
+# small one-line lambdas are the helper style (E731).
+#
+# The four GGUF reader names are inlined at the top of memory_budget.py,
+# so they are always defined and no noqa comments are needed.
+
+target-version = "py313"
+
+[lint]
+select = ["F", "W", "E1", "E2", "E3", "E4", "E7", "E9", "I001"]
+ignore = ["E731", "E741"]
+preview = true

@@ -1,0 +1,281 @@
+# AGENTS.md — working in this repository
+
+A static-memory tool, not a dashboard. It reads **one llama.cpp verbose log** and
+**that model's GGUF shards** once and prints one budget table: what the run's load
+phase costs, category by category, with a header block naming what was loaded. No
+loop, no `/proc`, no NVML, no GPU — only the log is needed, never a running server.
+The GGUF index reader is inlined into `memory_budget.py`, so the checkout stands
+on its own.
+
+## Files
+
+| File | Owns |
+|---|---|
+| `memory_budget.py` | the whole tool: log scan, GGUF header walk, table |
+| `test_memory_budget.py` | offline tests (no network, GPU, root, or gguf-py) |
+| `check.py` | the one check command: suite, compile, lint, render, goldens |
+| `ruff.toml` | lint rules: the small set the code complies with + house-style ignores |
+| `pyproject.toml` | quality config: ruff, mypy, basedpyright, pytest |
+| `docs/RUNTIME-ALLOCATIONS.md` | runtime allocation dictionary + cross-check table |
+| `.gitignore`, `.pre-commit-config.yaml` | repo hygiene |
+
+There is no `logs/` directory: logs belong to wherever you run `llama-server`, so
+**a log path is required every run**, and the frame prints it in its own `Log:`
+line. `check.py`'s `--logs-dir DIR` names the logs directory — `$MONITOR_DIR/logs`
+when that variable is set, else this checkout's own `logs/` — and says which path
+it picked when that directory holds no `.log`.
+
+## Read-only contract
+
+`test_read_only_contract` enforces it by walking `memory_budget.py`'s parse tree:
+
+- Reads are `open(..., "rb")`, an `mmap.ACCESS_READ` mapping, or a stat only. No
+  writes, sockets, started or signalled processes, edited config — a number in
+  this table is worth printing only while measuring it costs nothing.
+- `ACCESS_DEFAULT`, `PROT_WRITE`/`MAP_WRITE`, and any `open` mode containing `w`,
+  `a`, `x` or `+` are forbidden; the scan boundary maps and unmaps in one call.
+  The check reads the tree, not the prose, so a comment about llama.cpp opening
+  *its own* log with `fopen(path, "w")` passes.
+- The only writes anywhere are `check.py`'s goldens, into the `--golden DIR` you
+  name. Scratch goes under `/tmp/memory-budget/`, never in this directory — which
+  is why `check.py` compiles with `compile(src, path, "exec")` instead of
+  `py_compile`, and why it and the tests run with bytecode writing off: an
+  imported module would otherwise leave a `__pycache__` beside the very files
+  being checked.
+
+## Rules a change has to keep
+
+The table's shape: root rows `TENSORS` (tensor-type sub-categories under it),
+`MoE CACHE`, `PROJECTOR`, `DRAFT / 2ND MODEL`, `LoRA ADAPTER`, `KV CACHE`,
+`RECURRENT STATE`, `RUNTIME` — children `Compute Buffer` (one per context),
+`Nextn Buffer (h_nextn)`, `SSM Scratch`, `cuBLAS Workspaces` — then `TOTAL`.
+`RUNTIME`'s parent sums its children in bytes; its two derived scratch rows are
+sized for the worst case.
+
+**Cells and sources.**
+
+- Every number names its source — `GGUF`, `log`, `derived`, or a sentence saying
+  how a placement column was filled. A missing source is a labelled dash, never
+  `0` and never a guess: `Tensors —` means the source gives bytes, not tensors.
+- **A root row that has children — and `TOTAL` — prints no Source cell at all:**
+  its cells are its children's cells, and the children name the sources. A leaf
+  row always names its own, including a row the fold left alone.
+  (`test_rows_with_sub_rows_state_no_source`.)
+- Root rows are whole line items counted once: `MoE CACHE` sits beside `Experts`,
+  `TOTAL` sums the root rows. A parent sums its children **in bytes, never by
+  adding rounded GiB cells**, so rounding happens once — a parent can print a
+  cent above or below its printed children.
+- A placement cell no record supports stays `-`, and the row's Source cell says
+  how many of the row's tensors *were* placed. A short placement sum is a real
+  reading: the header's `Buffers:` line reconciles it (the doc's cross-check
+  table shows that arithmetic).
+
+**The `<=` mark.**
+
+- A static maximum prints `<=` on its cells and carries up its column: the two
+  derived scratch rows size for the worst case — one SSM pool for the largest
+  layer, cuBLAS's maximum stream count — so a run can hold less. A parent marks
+  a column when any child's cell in it is marked; `TOTAL` does the same over
+  the root rows.
+- A record-stated figure never gets the mark, so an unmarked cell beside a marked
+  one is what the log measured — that is how a reader reconciles a VRAM total
+  with a live `nvidia-smi` reading. A dash is never marked: it claims no quantity
+  to bound.
+  (`test_the_max_mark_reaches_only_cells_that_include_a_max`,
+  `test_a_dash_marks_no_column_and_carries_nothing_up`.)
+- The dynamic remainder — attention f16, matmul temps, 1.05× overhead,
+  `n_tok`-dependent buffers — stays grey: **no row**.
+
+**Row titles and columns.**
+
+- A root row's name is CAPITALIZED (`TENSORS`, `MoE CACHE`, `RUNTIME`, `TOTAL`),
+  a child's Title Cased (`Experts`, `Compute Buffer`): the caps are what tell a
+  reader the level. **An acronym is never respelled at either level** — `SSM`,
+  `PLE`, `MTP`, `cuBLAS` keep their caps and `MoE` keeps its lower `o`; the
+  exemption list is `MIXED_ACRONYMS` — and a parenthetical carries the record's
+  own identifier verbatim (`q8_0`, `CUDA0`). A child the fold promotes to the
+  root row re-spells its title through `as_root` (a runtime block whose only
+  child is the whole row prints the child as e.g. `cuBLAS WORKSPACES`); a
+  footnote item copies the spelling the table printed.
+  (`test_row_titles_spell_their_level`.)
+- The table's columns are named once: `COLUMNS` is the header's six labels with
+  their widths (the name column's width is the frame's own, so `None` there),
+  `GIB_COLS` the four a step may sum, colour or mark. Steps reach a cell as
+  `row.cell(idx)`; changing the table's shape is a change to those two names,
+  not to every step that touches a column.
+
+**Derived labels and the footnote.**
+
+- A derived step is called derived in the cell that prints it. The `load_mode`
+  placement is the only one no record states outright: Source `GGUF + log
+  (2 derived)`, footnote item `load_mode derivation`. Output-layer attribution
+  is the log's own record applied to a name llama.cpp's tensor table puts in
+  that layer, so it prints as plain `GGUF + log` — a derived mark on a figure
+  the log did state would understate the record.
+- The footnote is one markdown list of what **that frame** shows, in the order
+  the reader meets them: the `<=` mark, then one item per derived row the frame
+  printed — `load_mode derivation`, `SSM Scratch`, `cuBLAS Workspaces` (naming
+  *that log's own* `CUDA : ARCHS` figure, not the generic formula) — each naming
+  the input it is arithmetic on and, for the two scratch rows, what that input
+  sizes the worst case for. The mark's item prints only when the frame shows
+  that mark. Per-row accounting prose stays in the module docstring and the doc.
+  (`test_the_footnote_lists_only_what_this_frame_prints`.)
+
+**Fit blocks and compute buffers.**
+
+- Two fit line shapes are two row kinds: a device line's
+  `total = free + (self = model + context + compute) + unaccounted`, a `Host`
+  line's bare `self = model + context + compute`. Column widths move between
+  builds — a newer one right-aligns the parenthesised figure — so the needles
+  allow whitespace there (`test_a_padded_fit_block_is_parsed`).
+- A row of an opened block that neither needle reads is **counted, not treated
+  as the block's end**: the reader keeps going, the row prints dashes for the
+  figures it did not get, and its Source reads `log fit (1 row unread)`
+  (`test_an_unread_fit_row_prints_a_dash_naming_it`). Stopping at the first
+  unrecognised line would take the whole category off the table, reading as a
+  run that allocated no compute buffer.
+- The block's `compute` column feeds a `Compute Buffer` row only when the load
+  read states no `sched_reserve` pair at all: one block states the ONE attempt
+  it was fitting, so on a two-context run its column is one context's buffer,
+  and reading it as the run's whole compute cost leaves the other's off the table.
+- One compute buffer per context, so one row per context: `sched_reserve` prints
+  a device/host pair per `llama_context`, and llama.cpp's draft-context line
+  (`common_speculative_init_result: creating MTP draft context against the target
+  model`, in `common/speculative.cpp`) is the pass's context boundary — records
+  after it, reserve and all, are the draft's. Rows print `Compute Buffer (model)`
+  / `Compute Buffer (draft)`; a single-context run keeps the bare name. A context
+  that re-reserves contributes the figure it printed **last** — the buffer that
+  stayed live, never a sum of its trials
+  (`test_each_context_reserves_its_own_compute_buffer`).
+- The `Fit memory breakdown` and `Allocation fallbacks` sections stay REMOVED:
+  the fit record's figures appear once, in the `Compute Buffer` row under
+  `RUNTIME`, and the fallback records only ever *place* a tensor. Re-adding
+  either double-counts.
+
+**Per-context and per-file records.**
+
+- `llama_memory_recurrent: size` prints once per context, and a draft's
+  `size = 0.00 MiB` says only that the draft holds no recurrent state. The pass
+  keeps those records tagged by context and sums them, so one context's zero
+  never revokes another's figure
+  (`test_a_draft_contexts_zero_state_does_not_delete_the_targets`).
+- `h_nextn_dev_alloc: <buf> h_nextn buffer size = <MiB>` is the
+  `Nextn Buffer (h_nextn)` row. It sits under `RUNTIME`, not beside
+  `RECURRENT STATE`: a recurrent state is model state — sized from the GGUF's
+  `ssm` fields, saved and restored with the cache, counted in the fit block's
+  `context` column — while `h_nextn` is sized by batch shape and never saved
+  (`src/llama-memory-hybrid.cpp`). Record-stated and resident, so its cells print
+  bare, no `<=`, no footnote item; its placement is the device that record names
+  (`test_the_nextn_rows_print_their_own_record`).
+- Model-level figures are keyed per file: each `loaded meta data … from <path>`
+  line opens a file's records, and the `print_info` lines after it state *that*
+  file's numbers.
+
+**Blocks and grouping.**
+
+- One block per GGUF, each with its own files, total and `file type`; no GGUF's
+  tensors join another's categories. A `-mtp.gguf` name proves nothing — such a
+  file can carry a whole model — so the records decide which file is the model
+  and which is another one. Explicit shards go through the same first-model-then-
+  second-model grouping, so an explicit list cannot fold two whole models into
+  one block and one total (`test_explicit_shards_stay_separate_models`).
+- The header block: the model's log figures (tensor count, file size) live in the
+  block's own parenthetical, so its `total:` prints bare unless the log's own
+  `print_info: file size` and the pass's buffer totals DISAGREE — then they print
+  as `log's own records disagree:`. A projector or second-model block keeps its
+  `(log: N tensors, X GiB)` parenthetical. The `GGUF:` line prints only when the
+  files did not come from the log's paths (`args`, `the log names no GGUF`) — it
+  is the only place that names the files' provenance.
+- The LoRA adapter is its own block and its own `LoRA ADAPTER` root row: the
+  `loading lora adapter from` record keys a separate GGUF; its total comes from
+  the GGUF header's tensor count, its VRAM figure from the log's `<device> buffer
+  size` record. That figure is record-stated, so no `<=` mark and no footnote
+  item (`test_lora_block_prints_its_own_total`,
+  `test_lora_row_not_folded_into_tensors`, `test_lora_placement_from_records`,
+  `test_lora_no_max_mark_no_footnote`).
+
+**Pass selection.**
+
+- The last complete pass only — decided in the parser, never in the frame. A log
+  that loads the model twice (fit trial, then the real load) is split into load
+  passes, and the placement, KV, recurrent and `Compute Buffer` rows read one.
+- No printed cell numbers a pass: the `Load:` line states only what that pass did
+  in the log's own words, a compute row's Source names the record it read
+  (`log sched_reserve`, or `log fit` when the pass states no reserve), a placement
+  clause says `layer records`, not "the pass's". A pass index is not a quantity;
+  two frames are compared by their `Log:`/`parsed` lines
+  (`test_the_frame_names_no_pass`, `test_last_complete_pass`,
+  `test_a_second_run_reopens_the_scan`).
+
+**Placement attribution is record-driven.**
+
+- A tensor joins a VRAM/RAM/DISK column when the log names that tensor
+  (`buffer type overridden to X`, a lazy read) or names the device of the layer
+  its block sits in (`load_tensors: layer N assigned to device X` — one record
+  per repeating layer, one more for the output layer). A block past the last
+  repeating layer takes the output layer's device, where llama.cpp files any
+  block that is not a model layer; that record also places `output.weight`,
+  `output_norm.weight` and the `output_hc_*` heads (`src/llama-arch.cpp`). An
+  input-layer name no record names (`token_embd.weight`) stays a dash — llama.cpp
+  pins that layer to the CPU device without printing a record.
+- The `done_getting_tensors … (and N others)` lines count a group whose members
+  the log never lists: those bytes stay unattributed, never `one named tensor ×
+  the group's count`.
+
+**Needles and scan boundary.**
+
+- Needles carry their JSON field shape: a verbose log quotes the bare words
+  hundreds of times inside prompt text the model echoed, so an unanchored hunt
+  for them is unsafe (`test_quoted_patterns_in_noise_are_not_parsed`).
+- The scan breaks at the load phase and says how far it read: `scan_boundary`
+  locates the last `model loaded` line in raw bytes with an `rfind` over a
+  read-only mapping — never by parsing — and parsing stops at that line, full
+  stop: nothing after it is read, whether a newer pass-open or shutdown chatter
+  follows. The fit breakdown a compute row falls back to is the last one the
+  load phase prints; a breakdown after `model loaded` (the shutdown one) is not
+  read.
+
+**Frames.**
+
+- A frame names the input it read — the `Log:` line (file, size, mtime) and its
+  `parsed …` continuation (what fraction of the log's records the scan read) —
+  and two frames are comparable only when those lines match. A live log grows
+  and is truncated between runs, so quote a figure from a render, never from
+  memory.
+- The GGUF reader is inlined: `parse_gguf_header`, `_parse_gguf_buffer`,
+  `locate_gguf_split` and the enum constants live at the top of
+  `memory_budget.py`.
+
+## Working loop
+
+- Render one log: `python3 memory_budget.py /path/to/verbose.log` — the log is
+  positional and **required**; shards, if any, follow it; flags `-h`/`--help`.
+  A bad flag, a flag without its value, a missing file, or an unlocatable model
+  exits non-zero naming what was missing.
+- Tests: `python3 test_memory_budget.py` → one labelled line per test (`OK`,
+  `SKIP (why)`, `FAIL`), then `OK  (N tests)` — `OK  (N tests, k skipped)` when
+  the logs directory is missing, each skip naming the path it looked at (a
+  self-invoking `__main__`, no network). A passing test is never silent, so a
+  test that printed nothing is a test that does not exist.
+- Done means `python3 check.py` prints `OK  (N steps)`: the suite, every module
+  compiled from source without writing, ruff over the same modules (`ruff.toml`),
+  and every log in the logs directory rendered through the tool (`--logs-dir DIR`
+  names another set), each step's note being that render's own input fingerprint.
+  `--golden /tmp/memory-budget/golden` diffs each frame against stored output,
+  with the `Log:`/`parsed` lines cut from both sides first, so a frame that
+  matches while its input moved passes and says `(log input moved)`. The
+  pre-commit hook additionally runs mypy and basedpyright (`pyproject.toml`), so
+  a commit is clean only when all three linters pass.
+- A claim from this table is quoted as **row + its Source cell**; a claim about a
+  log's own figures is quoted from a render, not from the log.
+
+## Docs by pointer
+
+- **`docs/RUNTIME-ALLOCATIONS.md`** — the runtime allocation dictionary (SSM
+  Scratch, cuBLAS Workspaces, the buffer pool, why the fit line misses them, the
+  `Nextn Buffer` and `Compute Buffer` rows' own numbers) and its **cross-check
+  table**, which reconciles a frame's placement columns against its own
+  `Buffers:` line. Read its nvidia-smi gap section before comparing a static
+  figure with a live one.
+- `memory_budget.py`'s module docstring — the accounting rules and the full usage
+  text; it changes with the code.
