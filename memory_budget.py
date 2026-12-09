@@ -37,7 +37,7 @@ import sys
 import time
 from dataclasses import dataclass
 from dataclasses import replace as dataclass_replace
-from typing import NamedTuple, TypedDict
+from typing import Callable, NamedTuple, TypedDict
 
 # ---------------------------------------------------------------------------
 # GGUF constants (mirrors ggml/src/gguf.h)
@@ -874,57 +874,63 @@ def _pick_chosen(passes: list) -> int:
     return chosen
 
 
-def _file_record(msg: str, whole: dict) -> bool:
-    """A file-scoped record; True if the message was consumed."""
-    m = RE_META.match(msg)
-    if m:
-        whole["meta_paths"].append(m.group(3))
-        # this line opens a file's records: what follows describes this file
-        whole["cur_file"] = m.group(3)
-        whole["by_file"].setdefault(m.group(3), {})["n_tensors"] = int(m.group(2))
-        return True
-    m = RE_FILESIZE.match(msg)
-    if m:
-        # the BPW part of the record is matched, not stored: the log's
-        # `file type` line already states the quantisation and its bpw.
-        file_records(whole, whole["cur_file"])["file_size_gib"] = float(m.group(1))
-        return True
-    m = RE_FILETYPE.match(msg)
-    if m:
-        file_records(whole, whole["cur_file"])["file_type"] = m.group(1).strip()
-        return True
-    m = RE_MODEL_NAME.match(msg)
-    if m:
-        file_records(whole, whole["cur_file"])["model_name"] = m.group(1).strip()
+# Whole-log and file records, one handler per needle. A handler returns True
+# when it consumed the message; `_h_hfref` returns False when the reference
+# carries no repo shape, and the dispatch hands the record to the next needle.
+# File records key their figures under the file the preceding `loaded meta
+# data` line named (`whole["cur_file"]`).
+
+
+def _h_hfref(m, w):
+    if "/" in m.group(1) and ":" in m.group(1):
+        w["hf_ref"] = m.group(1)
         return True
     return False
 
 
-def _whole_handler(msg: str, whole: dict) -> bool:
-    """A log-level record; True if the message was consumed."""
-    m = RE_HFREF.match(msg)
-    if m and "/" in m.group(1) and ":" in m.group(1):
-        whole["hf_ref"] = m.group(1)
-        return True
-    m = RE_LOCAL.match(msg)
-    if m:
-        whole["local_paths"].append(m.group(1))
-        return True
-    m = RE_MMFILE.match(msg)
-    if m:
-        whole["mmproj_paths"].append(m.group(1))
-        return True
-    m = RE_MULTI_META.match(msg)
-    if m:
-        whole["extra_ggufs"] = int(m.group(1))
-        return True
-    if _file_record(msg, whole):
-        return True
-    m = RE_SYSINFO.match(msg)
-    if m:
-        whole["cc"] = int(m.group(1)) / 100.0
-        return True
-    return False
+def _h_local(m, w):
+    w["local_paths"].append(m.group(1))
+    return True
+
+
+def _h_mmfile(m, w):
+    w["mmproj_paths"].append(m.group(1))
+    return True
+
+
+def _h_multi_meta(m, w):
+    w["extra_ggufs"] = int(m.group(1))
+    return True
+
+
+def _h_meta(m, w):
+    # this line opens a file's records: what follows describes this file
+    w["meta_paths"].append(m.group(3))
+    w["cur_file"] = m.group(3)
+    w["by_file"].setdefault(m.group(3), {})["n_tensors"] = int(m.group(2))
+    return True
+
+
+def _h_filesize(m, w):
+    # the BPW part of the record is matched, not stored: the log's
+    # `file type` line already states the quantisation and its bpw.
+    file_records(w, w["cur_file"])["file_size_gib"] = float(m.group(1))
+    return True
+
+
+def _h_filetype(m, w):
+    file_records(w, w["cur_file"])["file_type"] = m.group(1).strip()
+    return True
+
+
+def _h_model_name(m, w):
+    file_records(w, w["cur_file"])["model_name"] = m.group(1).strip()
+    return True
+
+
+def _h_sysinfo(m, w):
+    w["cc"] = int(m.group(1)) / 100.0
+    return True
 
 
 def _h_override(m, b, w): b["override"].append((m.group(1), float(m.group(2)), m.group(4)))
@@ -1043,55 +1049,113 @@ def _h_lora_buf(m, b, w): b["lora_buf"].append((m.group(1), float(m.group(2))))
 def _h_lora_count(m, b, w): b["lora_count"] = int(m.group(1))
 
 
-_BUCKET_HANDLERS = (
-    (RE_OVERRIDE, _h_override),
-    (RE_FALLBACK, _h_fallback),
-    (RE_LAZY, _h_lazy),
-    (RE_LAYERNET, _h_layernet),
-    (RE_BUFFER, _h_buffer),
-    (RE_MTMD_NT, _h_mtmd_nt),
-    (RE_KV, _h_kv),
-    (RE_KVBUFFER, _h_kvbuffer),
-    (RE_KVMMAP, _h_kvmmapp),
-    (RE_KVDEV, _h_kvdev),
-    (RE_RECURRED, _h_recurrent),
-    (RE_RSBUF, _h_rsbuf),
-    (RE_ROTATION, _h_rotation),
-    (RE_COMPUTE, _h_compute),
-    (RE_NEXTN, _h_nextn),
-    (RE_MOE, _h_moe),
-    (RE_MOE_GROUP, _h_moe_group),
-    (RE_OFFLOAD, _h_offload),
-    (RE_MTMD_TOTAL, _h_mtmd_total),
-    (RE_MTMD_ADD, _h_mtmd_add),
-    (RE_MTMD_COMPUTE, _h_mtmd_compute),
-    (RE_HPARAMS_SIZE, _h_hparams_size),
-    (RE_HPARAMS_META, _h_hparams_meta),
-    (RE_MTMD_TENSORS, _h_mtmd_tensors),
-    (RE_MMPROJ_NAME, _h_mmproj_name),
-    (RE_DRAFT_CTX, _h_draft_ctx),
-    (RE_DRAFT_IMPL, _h_draft_impl),
-    (RE_LORA_LOAD, _h_lora_load),
-    (RE_LORA_TENSOR, _h_lora_tensor),
-    (RE_LORA_BUF, _h_lora_buf),
-    (RE_LORA_COUNT, _h_lora_count),
-)
+class _ScanState:
+    """The scan's mutable state: the log-level facts, the pass list, and the
+    index records are landing in. Index 0 is the pre-load pass; each boundary
+    `RE_PASS` record appends one."""
 
-
-def _bucket_handler(msg: str, b: dict, whole: dict) -> bool:
-    """A per-pass record; True if the message was consumed."""
-    for regex, handler in _BUCKET_HANDLERS:
-        m = regex.match(msg)
-        if m:
-            handler(m, b, whole)
-            return True
-    return False
+    def __init__(self, whole: dict):
+        self.whole = whole
+        self.passes: list = []
+        self.cur = 0
 
 
 def _pass_bucket(passes, idx):
     while len(passes) <= idx:
         passes.append(_new_bucket())
     return passes[idx]
+
+
+def _h_pass_open(m, st):
+    st.cur += 1
+    _pass_bucket(st.passes, st.cur)["load_mode"] = m.group(1)
+    st.whole["load_modes"].append(m.group(1))
+
+
+def _h_loaded(m, st):
+    st.whole["model_loaded"] = True
+    _pass_bucket(st.passes, st.cur)["loaded"] = True
+
+
+# One registry for every log record: (needle, scope, handler). Declaration
+# order IS dispatch order - the first needle that matches consumes the record.
+# Scope says which figures the record writes: "boundary" opens a load pass or
+# marks the load complete; "whole" and "file" write the log-level dict (a
+# file's records key under the file the `loaded meta data` line named);
+# "pass" write the current pass' bucket. A handler that returns False - the
+# -hf reference without a repo shape - declines the record, and the walk goes
+# on to the next needle. A record's needle, scope and handler are declared
+# here once, beside each other, instead of in a constant, an if-chain and a
+# dispatch tuple three sections apart. The handler slot is a bare Callable:
+# the scope tag decides the call convention (boundary: (m, st), whole/file:
+# (m, whole), pass: (m, bucket, whole)), so there is no single signature to
+# infer across the three.
+_RECORDS: tuple[tuple["re.Pattern", str, Callable], ...] = (
+    (RE_PASS, "boundary", _h_pass_open),
+    (RE_LOADED, "boundary", _h_loaded),
+    (RE_HFREF, "whole", _h_hfref),
+    (RE_LOCAL, "whole", _h_local),
+    (RE_MMFILE, "whole", _h_mmfile),
+    (RE_MULTI_META, "whole", _h_multi_meta),
+    (RE_META, "file", _h_meta),
+    (RE_FILESIZE, "file", _h_filesize),
+    (RE_FILETYPE, "file", _h_filetype),
+    (RE_MODEL_NAME, "file", _h_model_name),
+    (RE_SYSINFO, "whole", _h_sysinfo),
+    (RE_OVERRIDE, "pass", _h_override),
+    (RE_FALLBACK, "pass", _h_fallback),
+    (RE_LAZY, "pass", _h_lazy),
+    (RE_LAYERNET, "pass", _h_layernet),
+    (RE_BUFFER, "pass", _h_buffer),
+    (RE_MTMD_NT, "pass", _h_mtmd_nt),
+    (RE_KV, "pass", _h_kv),
+    (RE_KVBUFFER, "pass", _h_kvbuffer),
+    (RE_KVMMAP, "pass", _h_kvmmapp),
+    (RE_KVDEV, "pass", _h_kvdev),
+    (RE_RECURRED, "pass", _h_recurrent),
+    (RE_RSBUF, "pass", _h_rsbuf),
+    (RE_ROTATION, "pass", _h_rotation),
+    (RE_COMPUTE, "pass", _h_compute),
+    (RE_NEXTN, "pass", _h_nextn),
+    (RE_MOE, "pass", _h_moe),
+    (RE_MOE_GROUP, "pass", _h_moe_group),
+    (RE_OFFLOAD, "pass", _h_offload),
+    (RE_MTMD_TOTAL, "pass", _h_mtmd_total),
+    (RE_MTMD_ADD, "pass", _h_mtmd_add),
+    (RE_MTMD_COMPUTE, "pass", _h_mtmd_compute),
+    (RE_HPARAMS_SIZE, "pass", _h_hparams_size),
+    (RE_HPARAMS_META, "pass", _h_hparams_meta),
+    (RE_MTMD_TENSORS, "pass", _h_mtmd_tensors),
+    (RE_MMPROJ_NAME, "pass", _h_mmproj_name),
+    (RE_DRAFT_CTX, "pass", _h_draft_ctx),
+    (RE_DRAFT_IMPL, "pass", _h_draft_impl),
+    (RE_LORA_LOAD, "pass", _h_lora_load),
+    (RE_LORA_TENSOR, "pass", _h_lora_tensor),
+    (RE_LORA_BUF, "pass", _h_lora_buf),
+    (RE_LORA_COUNT, "pass", _h_lora_count),
+)
+
+
+def _dispatch(msg: str, st: _ScanState):
+    """Walk the record registry; the first needle whose handler takes the
+    record consumes it. A handler that returns False - the -hf reference
+    without a repo shape - declines the record and the walk goes on. Every
+    non-boundary record lands in the current pass' bucket whether or not a
+    needle read it - the pass exists from its first record on."""
+    for needle, scope, handler in _RECORDS:
+        m = needle.match(msg)
+        if m is None:
+            continue
+        if scope == "boundary":
+            handler(m, st)
+            return
+        bucket = _pass_bucket(st.passes, st.cur)
+        if scope == "pass":
+            handler(m, bucket, st.whole)
+            return
+        if handler(m, st.whole):
+            return
+    _pass_bucket(st.passes, st.cur)
 
 
 def _keep_fit(d, whole):
@@ -1113,9 +1177,6 @@ def _scan_records(path: str):
     offset the scan stopped at (None = the whole file), and `kept`/`n_rec`
     are the counts the caller prints.
     """
-    passes: list = []          # index 0 = pre-load; each RE_PASS appends one
-    cur = 0
-
     whole: dict = {
         "hf_ref": None, "local_paths": [], "mmproj_paths": [],
         "meta_paths": [], "extra_ggufs": None, "cc": None,
@@ -1130,6 +1191,7 @@ def _scan_records(path: str):
         "draft_named": None, "draft_ctx": False,
         "model_loaded": False, "load_modes": [],
     }
+    st = _ScanState(whole)
 
     boundary = scan_boundary(path)
     kept = 0
@@ -1155,24 +1217,9 @@ def _scan_records(path: str):
         if msg is None:
             continue
 
-        m = RE_PASS.match(msg)
-        if m:
-            cur += 1
-            _pass_bucket(passes, cur)["load_mode"] = m.group(1)
-            whole["load_modes"].append(m.group(1))
-            continue
-        if RE_LOADED.match(msg):
-            whole["model_loaded"] = True
-            _pass_bucket(passes, cur)["loaded"] = True
-            continue
+        _dispatch(msg, st)
 
-        _pass_bucket(passes, cur)  # make sure this pass' bucket exists
-
-        if _whole_handler(msg, whole):
-            continue
-        _bucket_handler(msg, _pass_bucket(passes, cur), whole)
-
-    return whole, passes, boundary, kept, n_rec
+    return whole, st.passes, boundary, kept, n_rec
 
 
 def _merge_loads(passes: list, target_idx: int, draft_idx: int, chosen: int) -> None:
