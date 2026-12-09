@@ -12,6 +12,14 @@ draft), Nextn Buffer, SSM Scratch, cuBLAS Workspaces - under the RUNTIME row.
 Every printed number names where it came from (GGUF, log, llama.cpp code) in a
 trailing Source column; a value with no source is a labelled dash, never a guess.
 
+A KV CACHE row's allocation splits when the log states LLAMA_KV_MMAP_DIR's
+`mmap KV buffer size` record: the QSA layers' K/V sit in a mapped sparse file,
+counted in DISK as the CPU_Mapped rule counts file pages. The instance rows keep
+their names from the `size =` records; each one's bytes split between its device
+buffer record's VRAM cell and the file's DISK cell, and the printed total is the
+records' sum - above the raw `size =` figure, because the file pads every tensor
+to a 4 KiB page.
+
 Usage:
     python3 memory_budget.py [--no-color] [--no-header] [--no-footer] <log> [<shard> ...]
 
@@ -555,8 +563,20 @@ RE_MTMD_NT = re.compile(r"^mtmd_model_loader: n_tensors:\s+(\d+)")
 RE_KV = re.compile(
     r"^llama_kv_cache: size =\s+([\d.]+) MiB \(\s*(\d+) cells,\s+(\d+) layers,\s+([\d/]+) seqs\), "
     r"K \((\w+)\):\s+([\d.]+) MiB, V \((\w+)\):\s+([\d.]+) MiB")
-RE_KVBUFFER = re.compile(r"^llama_kv_cache:\s+(\S+) KV buffer size =\s+([\d.]+) MiB")
+# The plain-buffer needle must not swallow the file-backed record below: that
+# record has its own needle, and a plain match would count the file's bytes as
+# a device buffer beside the row that already carries them.
+RE_KVBUFFER = re.compile(r"^llama_kv_cache:\s+(?!mmap\s)(\S+) KV buffer size =\s+([\d.]+) MiB")
 RE_KVDEV = re.compile(r"^llama_kv_cache: layer\s+\d+: dev = (\S+)")
+# LLAMA_KV_MMAP_DIR (src/llama-kv-cache.cpp): the K/V of the QSA layers sit in
+# a sparse, unlinked file in <dir>, mapped to host memory and used as a CPU
+# buffer. The record states the file's own size - every tensor padded to a
+# 4 KiB page - the layer count it holds, and the directory verbatim. The
+# per-layer `dev = ` record above still names the device for those layers: it
+# prints before the in-file decision, so it does not place them.
+RE_KVMMAP = re.compile(
+    r"^llama_kv_cache:\s+mmap KV buffer size =\s+([\d.]+) MiB "
+    r"\((\d+) layers, file-backed in (.+)\)\s*$")
 RE_RECURRED = re.compile(r"^llama_memory_recurrent: size =\s+([\d.]+) MiB")
 RE_RSBUF = re.compile(r"^llama_memory_recurrent:\s+(\S+) RS buffer size =\s+([\d.]+) MiB")
 RE_ROTATION = re.compile(r"^init_rotation:\s+(\S+) rotation buffer size =\s+([\d.]+) MiB")
@@ -832,7 +852,7 @@ def _new_bucket():
         "load_mode": None, "loaded": False,
         "override": [], "fallback": [], "lazy": {},
         "buffers": {}, "buffer_counts": {}, "layers": {},
-        "kv": [], "kv_buffer": [], "kv_dev": {}, "recurrent": [], "rs_buffer": [],
+        "kv_seq": [], "kv_dev": {}, "recurrent": [], "rs_buffer": [],
         "rotation": [], "compute": [], "nextn": [], "ctx": 0, "moe": None,
         "moe_groups": [],
         "offload": None, "mtmd_hparams": None, "mtmd_compute": None,
@@ -932,12 +952,27 @@ def _h_buffer(m, b, w):
 
 
 def _h_mtmd_nt(m, b, w): b["mtmd_nt"] = int(m.group(1))
-def _h_kv(m, b, w): b["kv"].append({"size": float(m.group(1)), "cells": int(m.group(2)),
-                                   "layers": int(m.group(3)), "seqs": m.group(4),
-                                   "k_quant": m.group(5), "k_mib": float(m.group(6)),
-                                   "v_quant": m.group(7), "v_mib": float(m.group(8))})
-def _h_kvbuffer(m, b, w): b["kv_buffer"].append((m.group(1), float(m.group(2))))
+
+
+def _h_kv(m, b, w):
+    # the cache's records go into one ordered sequence tagged with the context
+    # they belong to: a draft context prints its own cache records after the
+    # draft-context line, so the sequence pairs each cache's buffer and mmap
+    # records with its own `size =` record, and one context's figures never
+    # stand for another's.
+    b["kv_seq"].append(("size", b["ctx"], {
+        "size": float(m.group(1)), "cells": int(m.group(2)),
+        "layers": int(m.group(3)), "seqs": m.group(4),
+        "k_quant": m.group(5), "k_mib": float(m.group(6)),
+        "v_quant": m.group(7), "v_mib": float(m.group(8))}))
+
+
+def _h_kvbuffer(m, b, w): b["kv_seq"].append(("buf", b["ctx"], m.group(1), float(m.group(2))))
 def _h_kvdev(m, b, w): b["kv_dev"][m.group(1)] = b["kv_dev"].get(m.group(1), 0) + 1
+
+
+def _h_kvmmapp(m, b, w):
+    b["kv_seq"].append(("mmap", b["ctx"], float(m.group(1)), int(m.group(2)), m.group(3)))
 
 
 def _h_recurrent(m, b, w):
@@ -1017,6 +1052,7 @@ _BUCKET_HANDLERS = (
     (RE_MTMD_NT, _h_mtmd_nt),
     (RE_KV, _h_kv),
     (RE_KVBUFFER, _h_kvbuffer),
+    (RE_KVMMAP, _h_kvmmapp),
     (RE_KVDEV, _h_kvdev),
     (RE_RECURRED, _h_recurrent),
     (RE_RSBUF, _h_rsbuf),
@@ -1145,9 +1181,13 @@ def _merge_loads(passes: list, target_idx: int, draft_idx: int, chosen: int) -> 
     ctx 0, so a context's zero never revokes another's figure."""
     passes[draft_idx]["compute"] = [(1, d, s) for _, d, s in passes[draft_idx]["compute"]]
     passes[draft_idx]["recurrent"] = [(1, s) for _, s in passes[draft_idx]["recurrent"]]
+    # the draft's cache records carry the same tagging, so its `size =` record
+    # and its buffer and mmap records stay the draft context's own.
+    passes[draft_idx]["kv_seq"] = [(e[0], 1) + e[2:] for e in passes[draft_idx]["kv_seq"]]
     chosen_bucket = passes[chosen]
-    for key in ("compute", "recurrent", "kv", "kv_buffer", "rotation", "rs_buffer"):
+    for key in ("compute", "recurrent", "rotation", "rs_buffer"):
         chosen_bucket[key].extend(passes[target_idx][key])
+    chosen_bucket["kv_seq"].extend(passes[target_idx]["kv_seq"])
     for dev, cnt in passes[target_idx]["kv_dev"].items():
         chosen_bucket["kv_dev"][dev] = chosen_bucket["kv_dev"].get(dev, 0) + cnt
 
@@ -1528,7 +1568,7 @@ class Facts(TypedDict):
     """
     categories: dict[str, dict[str, int]]  # per tensor-type category: bytes, placement split, counts
     tensors: dict[str, int]                # the same, summed over every category
-    kv_rows: list                  # one entry per KV instance: cells, quants, dev
+    kv_rows: list                  # one entry per KV instance: cells, quants, size
     kv_mib: float                  # summed over those rows
     kv_place: str | None
     rot_mib: float
@@ -1721,7 +1761,7 @@ def _fit_figures(whole: dict) -> tuple:
 
 
 def _context_rows(chosen: dict, whole: dict) -> dict:
-    kv_rows = chosen.get("kv", [])
+    kv_rows = [e[2] for e in chosen.get("kv_seq", []) if e[0] == "size"]
     kv_mib = sum(r["size"] for r in kv_rows)
     # the log names the backend per layer (`llama_kv_cache: layer 7: dev = CUDA0`)
     kv_place = place_of_labels(chosen.get("kv_dev", {}))
@@ -2433,23 +2473,30 @@ def _lora_block(facts):
     return _gib(lora_bytes), [row]
 
 
+def _kv_quants(r):
+    """The cache's K/V quants as its `size =` record spells them: a V of
+    0.00 MiB is llama.cpp saying this cache holds K only - name that, don't
+    print a q4_0 V that has no bytes."""
+    if r["v_mib"]:
+        return "%s/%s" % (r["k_quant"], r["v_quant"])
+    return r["k_quant"]
+
+
+def _kv_instance_name(r):
+    """An instance row's name from its `size =` record: the layers it holds,
+    its own cell count, and its quants. Each instance's own cell count is what
+    the root row used to state once as the run's context window: the row above
+    has no source of its own, and the largest of these cells IS the figure
+    that line printed."""
+    return "  %d Layers (%s: %s)" % (r["layers"], _fmt_ctx(r["cells"]), _kv_quants(r))
+
+
 def _kv_sub_rows(kv_rows, kv_place):
-    subs = []
-    for r in kv_rows:
-        # a V of 0.00 MiB is llama.cpp saying this instance holds K only:
-        # name that, don't print a q4_0 V that has no bytes.
-        ctx = r["cells"]
-        kv_name = "  %d Layers (%s: %s" % (r["layers"], _fmt_ctx(ctx), r["k_quant"])
-        if r["v_mib"]:
-            kv_name += "/%s" % r["v_quant"]
-        # Each instance's own cell count, which the root row used to state
-        # once as the run's context window: the row above has no source of
-        # its own, and the largest of these cells IS the figure that line printed.
-        subs.append(_fmt_row(kv_name + ")", None, _mib(r["size"]),
-                             _mib(r["size"]) if kv_place == "device" else None,
-                             _mib(r["size"]) if kv_place == "host" else None, None,
-                             "log"))
-    return subs
+    return [_fmt_row(_kv_instance_name(r), None, _mib(r["size"]),
+                     _mib(r["size"]) if kv_place == "device" else None,
+                     _mib(r["size"]) if kv_place == "host" else None, None,
+                     "log")
+            for r in kv_rows]
 
 
 def _rot_sub_row(chosen, rot_mib):
@@ -2464,11 +2511,68 @@ def _rot_sub_row(chosen, rot_mib):
                     "log")
 
 
+def _kv_block_mmap(facts):
+    """The KV CACHE row of a pass that states LLAMA_KV_MMAP_DIR's record.
+
+    The QSA layers' K/V sit in a sparse, unlinked file mapped to host memory
+    (src/llama-kv-cache.cpp), and the log states that file's own size - every
+    tensor padded to a 4 KiB page - beside the device's buffer records, which
+    cover the device layers only. The instance rows keep their names from the
+    `size =` records; each one's bytes split between its device buffer record's
+    VRAM/RAM cell and the file's DISK cell, and the printed total is the
+    records' sum - above the raw `size =` figure, because the file pads every
+    tensor to a page. The parent sums the rows. Every figure is record-stated,
+    so no cell carries the `<=` mark and the footnote raises no item here.
+    """
+    chosen = facts["chosen_pass"]
+    # Pair each cache's buffer and mmap records with its own `size =` record:
+    # the records print before the cache's size line, so accumulate them and
+    # hand them to the next size record. Grouped by context so one context's
+    # records never pair with another's.
+    by_ctx = {}
+    for e in chosen.get("kv_seq") or []:
+        by_ctx.setdefault(e[1], []).append(e)
+    subs = []
+    sums = {"device": 0.0, "host": 0.0, "disk": 0.0}
+    for _ctx in sorted(by_ctx):
+        pend, disk = [], 0.0
+        for e in by_ctx[_ctx]:
+            kind = e[0]
+            if kind == "buf":
+                pend.append((e[2], e[3]))
+            elif kind == "mmap":
+                disk += e[2]
+            else:
+                rec = e[2]
+                dev = sum(m for lab, m in pend if place_of(lab) == "device")
+                host = sum(m for lab, m in pend if place_of(lab) == "host")
+                total = dev + host + disk
+                subs.append(_fmt_row(_kv_instance_name(rec), None, _mib(total),
+                                     _mib(dev) or None, _mib(host) or None,
+                                     _mib(disk) or None, "log"))
+                sums["device"] += dev
+                sums["host"] += host
+                sums["disk"] += disk
+                pend, disk = [], 0.0
+    rot = _rot_sub_row(chosen, facts["rot_mib"])
+    if rot:
+        subs.append(rot)
+    total = sums["device"] + sums["host"] + sums["disk"]
+    parent = _fmt_row("KV CACHE", None, _mib(total),
+                      _mib(sums["device"]) if sums["device"] else None,
+                      _mib(sums["host"]) if sums["host"] else None,
+                      _mib(sums["disk"]) if sums["disk"] else None, "")
+    return _mib(total), [parent] + subs
+
+
 def _kv_block(facts):
     kv_mib, kv_place = facts["kv_mib"], facts["kv_place"]
-    if not kv_mib:
-        return None
     chosen = facts["chosen_pass"]
+    has_mmap = any(e[0] == "mmap" for e in chosen.get("kv_seq") or [])
+    if not kv_mib and not has_mmap:
+        return None
+    if has_mmap:
+        return _kv_block_mmap(facts)
     subs = _kv_sub_rows(facts["kv_rows"], kv_place)
     rot = _rot_sub_row(chosen, facts["rot_mib"])
     if rot:

@@ -1098,6 +1098,186 @@ def test_last_complete_pass():
     assert abs(kv_gib - 100.0 / 1024) < 0.005, out
 
 
+def test_the_mmap_kv_record_splits_device_and_disk():
+    """A pass that states LLAMA_KV_MMAP_DIR's record splits the KV row's bytes.
+
+    The QSA layers' K/V sit in a mapped sparse file (src/llama-kv-cache.cpp),
+    and the log states that file's own size beside the device's buffer record,
+    which covers the device layers only. The instance row keeps its name from
+    the `size =` record; its bytes split between the buffer record's VRAM cell
+    and the file's DISK cell - the CPU_Mapped rule counts file pages - and the
+    printed total is the records' sum, standing above the raw `size =` figure
+    because the file pads every tensor to a 4 KiB page. The record's directory
+    prints nowhere: the DISK column already says these bytes are file pages.
+    """
+    shard = make_gguf(tmp("mmapkv.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = make_log_lines(tmp("mmapkv.log"), [
+        LOAD_PASS_MMAP,
+        'llama_kv_cache:       mmap KV buffer size =  13.60 MiB (7 layers, file-backed in /var/kv)',
+        'llama_kv_cache:      CUDA0 KV buffer size =  86.40 MiB',
+        'llama_kv_cache: size = 96.00 MiB ( 100 cells,  1 layers,  1/1 seqs),'
+        ' K (q8_0): 48.00 MiB, V (q8_0): 48.00 MiB',
+        MODEL_LOADED,
+    ])
+    out = run_budget(log, [shard])
+    rows = table_cells(out)
+    parent = rows["KV CACHE"]
+    inst = next(r for n, r in rows.items()
+                if r["is_root"] is False and "Layers" in n)
+    assert not any(n.startswith("mmap KV") for n in rows), rows  # no separate row
+    assert "/var/kv" not in out, out  # the record's directory prints nowhere
+    # the instance row keeps its name from the size record; its bytes split
+    assert num(inst, "VRAM GiB") == round(86.40 / 1024, 2), inst
+    assert num(inst, "DISK GiB") == round(13.60 / 1024, 2), inst
+    # the printed total is the records' sum, above the size record's 96.00
+    assert num(inst, "Total GiB") == round((86.40 + 13.60) / 1024, 2), inst
+    # the parent sums the instance row
+    assert num(parent, "Total GiB") == round((86.40 + 13.60) / 1024, 2), parent
+    assert num(parent, "VRAM GiB") == round(86.40 / 1024, 2), parent
+    assert num(parent, "DISK GiB") == round(13.60 / 1024, 2), parent
+    assert parent["Source"] == "", parent  # a parent with children names no source
+
+
+def test_the_plain_buffer_needle_does_not_swallow_the_mmap_record():
+    """The file-backed record is read once, by its own needle.
+
+    The mmap line also matches the plain `KV buffer size` needle's shape, and
+    a plain match would count the file's bytes as a device buffer beside the
+    row that already carries them: the parent's VRAM cell would hold the
+    file's bytes and its DISK cell the same bytes again. With the mmap label
+    excluded from the plain needle, the file's bytes print once, in DISK.
+    """
+    shard = make_gguf(tmp("swallow.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = make_log_lines(tmp("swallow.log"), [
+        LOAD_PASS_MMAP,
+        'llama_kv_cache:       mmap KV buffer size =  13.60 MiB (7 layers, file-backed in /var/kv)',
+        'llama_kv_cache: size = 100.00 MiB ( 100 cells,  1 layers,  1/1 seqs),'
+        ' K (q8_0): 50.00 MiB, V (q8_0): 50.00 MiB',
+        MODEL_LOADED,
+    ])
+    out = run_budget(log, [shard])
+    rows = table_cells(out)
+    parent = rows["KV CACHE"]
+    assert num(parent, "DISK GiB") == round(13.60 / 1024, 2), parent
+    assert num(parent, "VRAM GiB") is None, parent
+    assert num(parent, "Total GiB") == round(13.60 / 1024, 2), parent
+
+
+def test_a_draft_contexts_mmap_record_is_the_drafts():
+    """A draft context's mmap record is the draft's, tagged by context.
+
+    The MTP draft context maps its one layer too, and prints its own mmap
+    record after the `creating MTP draft context` line. Tagged by context like
+    the compute and recurrent records, the draft's file-backed bytes land in the
+    draft's own instance row - beside the target's, each carrying its context's
+    split - and the parent sums both.
+    """
+    shard = make_gguf(tmp("draftmmap.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = make_log_lines(tmp("draftmmap.log"), [
+        LOAD_PASS_MMAP,
+        'llama_kv_cache:       mmap KV buffer size =  13.60 MiB (7 layers, file-backed in /var/kv)',
+        'llama_kv_cache:      CUDA0 KV buffer size =  86.40 MiB',
+        'llama_kv_cache: size = 100.00 MiB ( 100 cells,  1 layers,  1/1 seqs),'
+        ' K (q8_0): 50.00 MiB, V (q8_0): 50.00 MiB',
+        "common_speculative_init_result: creating MTP draft context"
+        " against the target model '/m.gguf'",
+        'llama_kv_cache:       mmap KV buffer size =   2.00 MiB (1 layers, file-backed in /var/kv)',
+        'llama_kv_cache:      CUDA0 KV buffer size =  18.00 MiB',
+        'llama_kv_cache: size =  20.00 MiB (  40 cells,  1 layers,  1/1 seqs),'
+        ' K (f16): 10.00 MiB, V (f16): 10.00 MiB',
+        MODEL_LOADED,
+    ])
+    out = run_budget(log, [shard])
+    rows = table_cells(out)
+    assert not any(n.startswith("mmap KV") for n in rows), rows
+    inst = [r for n, r in rows.items() if r["is_root"] is False and "Layers" in n]
+    assert len(inst) == 2, inst  # the target's and the draft's
+    # each instance row carries its own context's split, not the other's
+    vr = sorted(x for x in (num(r, "VRAM GiB") for r in inst) if x is not None)
+    dk = sorted(x for x in (num(r, "DISK GiB") for r in inst) if x is not None)
+    assert vr == [round(18.00 / 1024, 2), round(86.40 / 1024, 2)], vr
+    assert dk == [round(2.00 / 1024, 2), round(13.60 / 1024, 2)], dk
+    parent = rows["KV CACHE"]
+    assert num(parent, "DISK GiB") == round((13.60 + 2.00) / 1024, 2), parent
+    assert num(parent, "VRAM GiB") == round((86.40 + 18.00) / 1024, 2), parent
+    assert num(parent, "Total GiB") == round((86.40 + 13.60 + 18.00 + 2.00) / 1024, 2), parent
+
+
+def test_rotation_stays_on_device_under_file_backed_kv():
+    """The rotation matrices of file-backed layers stay on the device.
+
+    llama.cpp allocates them on the layer's device buffer, not the file-backed
+    cache (init_rotation, src/llama-kv-cache.cpp), so the Rotation Buffers row
+    reads its own record's placement: VRAM, beside the instance row whose bytes
+    split into VRAM and DISK. The parent's figure is the instance row's sum.
+    """
+    shard = make_gguf(tmp("rotkv.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = make_log_lines(tmp("rotkv.log"), [
+        LOAD_PASS_MMAP,
+        'llama_kv_cache:       mmap KV buffer size =  13.60 MiB (7 layers, file-backed in /var/kv)',
+        'llama_kv_cache:      CUDA0 KV buffer size =  86.40 MiB',
+        'llama_kv_cache: size = 100.00 MiB ( 100 cells,  1 layers,  1/1 seqs),'
+        ' K (q8_0): 50.00 MiB, V (q8_0): 50.00 MiB',
+        'init_rotation:       CUDA0 rotation buffer size =   1.25 MiB',
+        MODEL_LOADED,
+    ])
+    out = run_budget(log, [shard])
+    rows = table_cells(out)
+    rot = rows["Rotation Buffers"]
+    assert num(rot, "VRAM GiB") == round(1.25 / 1024, 2), rot
+    assert num(rot, "DISK GiB") is None, rot
+    parent = rows["KV CACHE"]
+    assert num(parent, "Total GiB") == round((86.40 + 13.60) / 1024, 2), parent
+
+
+def test_kv_without_mmap_keeps_its_size_total():
+    """Without the mmap record, the `size =` record is still the printed total.
+
+    The buffer records sit beside the instance rows in every KV cache log, and
+    switching the total to them without the file-backed record would change
+    every frame that never used LLAMA_KV_MMAP_DIR: the split is the record's,
+    not the table's.
+    """
+    shard = make_gguf(tmp("nommap.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = make_log_lines(tmp("nommap.log"), [
+        LOAD_PASS_MMAP,
+        'llama_kv_cache: size = 100.00 MiB ( 100 cells,  1 layers,  1/1 seqs),'
+        ' K (q8_0): 50.00 MiB, V (q8_0): 50.00 MiB',
+        'llama_kv_cache:      CUDA0 KV buffer size =  86.40 MiB',
+        MODEL_LOADED,
+    ])
+    out = run_budget(log, [shard])
+    rows = table_cells(out)
+    assert num(rows["KV CACHE"], "Total GiB") == round(100.0 / 1024, 2), rows
+    assert not any(n.startswith("mmap KV") for n in rows), rows
+
+
+def test_quoted_mmap_kv_is_not_parsed():
+    """A quoted mmap record is not that record.
+
+    The needle is anchored at the msg start like every other: an indented copy
+    of the mmap record inside echoed traffic does not parse, and its figure
+    stays off the table.
+    """
+    shard = make_gguf(tmp("noisekv.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = tmp("noisekv.log")
+    with open(log, "w") as f:
+        f.write(rec(LOAD_PASS_MMAP))
+        f.write(rec('  llama_kv_cache:       mmap KV buffer size = 9999.00 MiB'
+                    ' (7 layers, file-backed in /EVIL/kv)', level="debug"))
+        f.write(rec('llama_kv_cache: size = 100.00 MiB ( 100 cells,  1 layers,  1/1 seqs),'
+                    ' K (q8_0): 50.00 MiB, V (q8_0): 50.00 MiB'))
+        f.write(rec(MODEL_LOADED))
+    out = run_budget(log, [shard])
+    assert "9999" not in out and "/EVIL/" not in out, out
+
+
 def test_quoted_patterns_in_noise_are_not_parsed():
     """Debug chatter that QUOTES a scanned line is not that line.
 
@@ -1656,7 +1836,7 @@ def test_plain_log_parses_the_same_facts():
     L = mb.scan_log(log)
     assert L["log_facts"]["model_loaded"]
     assert L["log_facts"]["load_modes"] == []
-    assert L["load_passes"][0]["kv"] is not None
+    assert L["load_passes"][0]["kv_seq"] is not None
     assert L["load_passes"][0]["recurrent"] is not None
 
 

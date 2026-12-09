@@ -159,6 +159,25 @@ sized for the worst case.
   keeps those records tagged by context and sums them, so one context's zero
   never revokes another's figure
   (`test_a_draft_contexts_zero_state_does_not_delete_the_targets`).
+- `llama_kv_cache: mmap KV buffer size = <MiB> (<N> layers, file-backed in
+  <dir>)` is LLAMA_KV_MMAP_DIR's record (`kv_file_map`,
+  `src/llama-kv-cache.cpp`): the QSA layers' K/V sit in a sparse, unlinked file
+  mapped to host memory. A pass that states it splits the `KV CACHE` instance
+  rows' bytes — no row is added: each instance row keeps its name from its
+  context's `size =` record, and its bytes split between its device's
+  `<buf> KV buffer size` record (VRAM/RAM — that record covers the device
+  layers only) and the file record's DISK cell (the `CPU_Mapped` rule counts
+  file pages, and the page cache holds the hot rows in RAM). The printed total
+  is the records' sum, standing above the raw `size =` figure because the file
+  pads every tensor to a 4 KiB page. The directory the record states prints
+  nowhere: the DISK column already says these bytes are file pages. The record
+  is tagged by context like the compute and recurrent records — the MTP draft
+  context maps its one layer too. The per-layer `dev = ` record still names the
+  device for the file-backed layers (it prints before the in-file decision), so
+  it does not place them.
+  (`test_the_mmap_kv_record_splits_device_and_disk`,
+  `test_a_draft_contexts_mmap_record_is_the_drafts`,
+  `test_kv_without_mmap_keeps_its_size_total`)
 - `h_nextn_dev_alloc: <buf> h_nextn buffer size = <MiB>` is the
   `Nextn Buffer (h_nextn)` row. It sits under `RUNTIME`, not beside
   `RECURRENT STATE`: a recurrent state is model state — sized from the GGUF's
@@ -273,9 +292,9 @@ sized for the worst case.
 
 - **`docs/RUNTIME-ALLOCATIONS.md`** — the runtime allocation dictionary (SSM
   Scratch, cuBLAS Workspaces, the buffer pool, why the fit line misses them, the
-  `Nextn Buffer` and `Compute Buffer` rows' own numbers) and its **cross-check
-  table**, which reconciles a frame's placement columns against its own
-  `Buffers:` line. Read its nvidia-smi gap section before comparing a static
-  figure with a live one.
+  `Nextn Buffer` and `Compute Buffer` rows' own numbers, the file-backed K/V
+  split) and its **cross-check table**, which reconciles a frame's placement
+  columns against its own `Buffers:` line. Read its nvidia-smi gap section
+  before comparing a static figure with a live one.
 - `memory_budget.py`'s module docstring — the accounting rules and the full usage
   text; it changes with the code.

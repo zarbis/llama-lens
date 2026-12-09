@@ -115,6 +115,22 @@ sits next to a live VRAM reading.
 
 ---
 
+## The file-backed K/V split (LLAMA_KV_MMAP_DIR)
+
+| Fact | Value | Source (symbol) |
+|---|---|---|
+| what it is | the K/V of the QSA layers of a qwen4exp model in a sparse, unlinked file in `<dir>`, mapped to host memory and used as a normal CPU buffer; the indexer cache, GDN state and the other layers stay on the device | `llama_kv_cache` constructor's `LLAMA_KV_MMAP_DIR` branch, `kv_file_map`, `layer_in_file` (`src/llama-kv-cache.cpp`) |
+| where the number comes from | the log's own `llama_kv_cache: mmap KV buffer size = <MiB> (<N> layers, file-backed in <dir>)` record — the file's own size, with every tensor padded to a 4 KiB page (`GGML_PAD`) | `RE_KVMMAP` (`memory_budget.py`) |
+| no new row | the split adds no row: each `KV CACHE` instance row keeps its name from its context's `size =` record (layers, cells, quants), and the directory the mmap record states prints nowhere — the DISK column already says these bytes are file pages | `_kv_block_mmap` (`memory_budget.py`) |
+| how the bytes split | the instance row's bytes split between its device's `<buf> KV buffer size` record — which covers the device layers only — in VRAM/RAM, and the file record's MiB in DISK; the parent sums the instance rows, so the printed total is the records' sum, standing above the raw `size =` figure because the page padding | `_kv_block_mmap` (`memory_budget.py`) |
+| its column | DISK, as the `CPU_Mapped` rule counts file pages: the OS page cache holds the hot rows in RAM and the sparse file holds the rest on disk | `place_of` (`memory_budget.py`) |
+| per context | tagged by context like the compute and recurrent records: the MTP draft context maps its one layer too and prints its own record, landing in the draft's own instance row | `_h_kvmmapp` (`memory_budget.py`) |
+| rotation matrices | stay on the device: `init_rotation` allocates them on the layer's device buffer, not the file-backed cache, so the `Rotation Buffers` row reads its own record's placement | `init_rotation` (`src/llama-kv-cache.cpp`) |
+| its Source cell | `log` — record-stated, so cells print bare, no `<=`, no footnote item | `build_rows` (`memory_budget.py`) |
+| what it is NOT | not a live reading: the file is sparse and `clear()` punches a hole rather than writing zeros, so the mapped size is the budget figure, not the resident one. And the per-layer `dev = ` record still names the device for the file-backed layers — it prints before the in-file decision — so it does not place them | `llama_kv_cache::clear` (`src/llama-kv-cache.cpp`) |
+
+---
+
 ## Cross-check: the `Buffers:` line against the placement columns
 
 The header prints the chosen pass's own buffer totals:
@@ -138,6 +154,7 @@ Buffers:  <backend> <size> GiB in <count>, … (log)
 | how to reconcile a frame | each row's VRAM/RAM/DISK cells sum to the `Buffers:` line's figure for that backend; the `<=` mark on the derived scratch rows carries up to the parent and `TOTAL`. The specific figures depend on the log and drift with it | that frame's `Buffers:` line vs its rows |
 | what `<=` means here | the most a line item can cost, not what the run holds: one SSM pool sized for the largest layer, cuBLAS at `GGML_CUDA_MAX_STREAMS` × 32 MiB. The mark spreads up a column only — VRAM marked (the scratch rows are device allocations), RAM and DISK not | `fmt_row(..., max_cols=...)`, `_mark_cols()` (`memory_budget.py`); the footnote's `<=` line |
 | dash vs zero | a column that sums to nothing prints `-`, never `0.00`: nothing attributed is not nothing allocated | `gib_named()` (`memory_budget.py`) |
+| why the KV DISK cell is not in the `Buffers:` line | the file-backed K/V is the cache's own record, not a loader buffer record: it prints in the `KV CACHE` row's DISK cell and `TOTAL`'s, and the `Buffers:` line never carries it | `RE_KVMMAP` vs `RE_BUFFER` (`memory_budget.py`) |
 
 ---
 
@@ -185,6 +202,7 @@ and 20.01 MiB (`h_nextn`) are three allocations the fit block puts in
 | h_nextn lifetime | `common_speculative_impl_draft_mtp` turns device rows on via `llama_set_embeddings_nextn_dev`, off in its destructor | `common/speculative.cpp` |
 | fit block's sums | `llama_context::memory_breakdown` (model, cache, MoE cache, compute — `h_nextn` in none, lands in `unaccounted`) | `src/llama-context.cpp` |
 | recurrent state is model state | `llama_memory_hybrid`'s `mem_attn` (`llama_kv_cache`) / `mem_recr` (`llama_memory_recurrent`) siblings | `src/llama-memory-hybrid.cpp` |
+| file-backed K/V | `LLAMA_KV_MMAP_DIR`, `kv_file_map`, `layer_in_file`; prints `mmap KV buffer size = <MiB> (<N> layers, file-backed in <dir>)` | `src/llama-kv-cache.cpp` |
 | buffer-list address rule | `buft_list_layer` selection; `llama_model::dev_output` | `src/llama-model-loader.cpp`, `src/llama-model.h` |
 | tensor layer classes | `LLM_TENSOR_LAYER_OUTPUT` / `LLM_TENSOR_LAYER_INPUT` table | `src/llama-arch.cpp`, `src/llama-arch.h` |
 | `CPU_Mapped` buffer name | the `CPU_Mapped` name string | `ggml/src/ggml-backend.cpp` |
