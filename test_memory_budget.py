@@ -182,6 +182,32 @@ def _num(val):
     return None if val == "-" else float(val)
 
 
+def rows_for(log_path, shard_paths):
+    """The tool's rows for one run, crossed at the seam instead of the render.
+
+    The composition main() crosses - scan the log, locate the GGUFs, read
+    their headers, gather the facts, build the rows - minus printing: a
+    content test reads a Row's fields (figure, source, marks, notes) instead
+    of re-parsing the printed table. The render step keeps its own tests, and
+    main()'s CLI keeps its.
+    """
+    L = mb.scan_log(log_path)
+    resolved = mb.resolve_ggufs(L, list(shard_paths))
+    assert resolved.model, "no model GGUF located for %s" % log_path
+    headers = mb.read_headers(resolved)
+    assert not headers.err, headers.err
+    facts = mb.gather_facts(L, resolved, headers)
+    return mb.build_rows(facts)
+
+
+def row_named(all_rows, name):
+    """The row whose printed name - indent stripped - is `name`."""
+    for r in all_rows:
+        if r.name.strip() == name:
+            return r
+    raise AssertionError("no row named %r in the frame" % name)
+
+
 def tmp(name):
     """A path in the run's temp directory: one name per file, no two collide."""
     return os.path.join(WORK.name, name)
@@ -380,24 +406,24 @@ def test_each_context_reserves_its_own_compute_buffer():
                                 {"kind": "device", "name": "CUDA0",
                                  "total": 1000.0, "free": 500.0,
                                  "compute": 3125.0}]}}) + "\n")
-    out = run_budget(log, [shard])
-    rows = table_cells(out)
-    model = next(r for n, r in rows.items() if n == "Compute Buffer (model)")
-    draft = next(r for n, r in rows.items() if n == "Compute Buffer (draft)")
-    assert not model["is_root"] and not draft["is_root"], out
+    all_rows, root_rows = rows_for(log, [shard])
+    roots = {r.name for r in root_rows}
+    model = row_named(all_rows, "Compute Buffer (model)")
+    draft = row_named(all_rows, "Compute Buffer (draft)")
+    assert model.name not in roots and draft.name not in roots
     for r in (model, draft):
-        assert r["Source"] == "log sched_reserve", r  # the record, per row
-    assert num(model, "VRAM GiB") == round(3290.32 / 1024, 2), model
-    assert num(model, "RAM GiB") == round(1017.03 / 1024, 2), model
-    assert num(draft, "VRAM GiB") == round(3300.10 / 1024, 2), draft
-    assert "3125.02" not in out, out  # the re-reserved figure is not added
-    assert "log fit" not in out, out  # and the fit block adds nothing here
-    parent = rows["RUNTIME"]
-    assert num(parent, "Total GiB") == round((3290.32 + 1017.03
-                                             + 3300.10 + 987.02) / 1024, 2), parent
+        assert r.source == "log sched_reserve", r  # the record, per row
+    assert _num(model.vram) == round(3290.32 / 1024, 2), model
+    assert _num(model.ram) == round(1017.03 / 1024, 2), model
+    assert _num(draft.vram) == round(3300.10 / 1024, 2), draft
+    # the re-reserved figure is not added: the draft's cells hold its last
+    # reserve alone, and no row read the fit block
+    assert all("log fit" not in r.source for r in all_rows)
+    parent = row_named(all_rows, "RUNTIME")
+    assert _num(parent.total) == round((3290.32 + 1017.03
+                                        + 3300.10 + 987.02) / 1024, 2), parent
     # every cell here came from a record, so no column carries the max mark
-    assert not any(v.startswith("<=") for k, v in parent.items()
-                   if k.endswith("GiB")), parent
+    assert not parent.max_cols, parent
 
 
 def test_dspark_draft_opens_its_own_pass():
@@ -430,26 +456,25 @@ def test_dspark_draft_opens_its_own_pass():
         'llama_kv_cache: size =   18.00 MiB (  2304 cells,   2 layers,  1/1 seqs), K (f16):    9.00 MiB, V (f16):    9.00 MiB',
         MODEL_LOADED,
     ])
-    out = run_budget(log, [shard])
-    rows = table_cells(out)
+    all_rows, root_rows = rows_for(log, [shard])
+    roots = {r.name for r in root_rows}
     # two compute buffer rows, one per context
-    model = next(r for n, r in rows.items() if n == "Compute Buffer (model)")
-    draft = next(r for n, r in rows.items() if n == "Compute Buffer (draft)")
-    assert num(model, "VRAM GiB") == round(692.63 / 1024, 2), model
-    assert num(model, "RAM GiB") == round(265.54 / 1024, 2), model
-    assert num(draft, "VRAM GiB") == round(1575.73 / 1024, 2), draft
-    assert num(draft, "RAM GiB") == round(92.04 / 1024, 2), draft
+    model = row_named(all_rows, "Compute Buffer (model)")
+    draft = row_named(all_rows, "Compute Buffer (draft)")
+    assert _num(model.vram) == round(692.63 / 1024, 2), model
+    assert _num(model.ram) == round(265.54 / 1024, 2), model
+    assert _num(draft.vram) == round(1575.73 / 1024, 2), draft
+    assert _num(draft.ram) == round(92.04 / 1024, 2), draft
     # the target's recurrent state is in the table
-    assert "RECURRENT STATE" in rows, out
-    assert num(rows["RECURRENT STATE"], "Total GiB") == round(3.66 / 1024, 2), rows
+    rs = row_named(all_rows, "RECURRENT STATE")
+    assert _num(rs.total) == round(3.66 / 1024, 2), rs
     # the target's KV records are merged in: four rows, not two
-    kv_rows = [n for n, r in rows.items()
-               if r["is_root"] is False and "Layers" in n]
+    kv_rows = [r for r in all_rows if r.name not in roots and "Layers" in r.name]
     assert len(kv_rows) == 4, kv_rows  # target's 2 + draft's 2
     # the RUNTIME parent sums both reserves
-    parent = rows["RUNTIME"]
+    parent = row_named(all_rows, "RUNTIME")
     expected = round((692.63 + 265.54 + 1575.73 + 92.04) / 1024, 2)
-    assert num(parent, "Total GiB") == expected, parent
+    assert _num(parent.total) == expected, parent
 
 
 def test_a_draft_contexts_zero_state_does_not_delete_the_targets():
@@ -475,11 +500,10 @@ def test_a_draft_contexts_zero_state_does_not_delete_the_targets():
         '  1 seqs  0 rs_seq), R (f32):    0.00 MiB',
         MODEL_LOADED,
     ])
-    out = run_budget(log, [shard])
-    rows = table_cells(out)
-    assert "RECURRENT STATE" in rows, out
-    assert num(rows["RECURRENT STATE"], "Total GiB") == round(251.25 / 1024, 2), rows
-    assert rows["RECURRENT STATE"]["VRAM GiB"] == "0.25", rows  # CUDA0, per the record
+    all_rows, _roots = rows_for(log, [shard])
+    rs = row_named(all_rows, "RECURRENT STATE")
+    assert _num(rs.total) == round(251.25 / 1024, 2), rs
+    assert rs.vram == "0.25", rs  # CUDA0, per the record
 
 
 def test_the_nextn_rows_print_their_own_record():
@@ -501,16 +525,19 @@ def test_the_nextn_rows_print_their_own_record():
         'h_nextn_dev_alloc:  CUDA0 h_nextn buffer size =   20.01 MiB',
         MODEL_LOADED,
     ])
-    out = run_budget(log, [shard])
-    rows = table_cells(out)
-    row = next(r for n, r in rows.items() if n == "Nextn Buffer (h_nextn)")
-    assert not row["is_root"] and row["Source"] == "log", row
-    assert num(row, "Total GiB") == round(20.01 / 1024, 2), row
-    assert num(row, "VRAM GiB") == round(20.01 / 1024, 2), row
-    assert row["RAM GiB"] == "-" and row["DISK GiB"] == "-", row  # placed, not guessed
-    parent = rows["RUNTIME"]
-    assert num(parent, "Total GiB") == round((500.00 + 20.01) / 1024, 2), parent
-    assert "Nextn" not in out.split("How to read the table:")[1], out  # no item: a record
+    all_rows, root_rows = rows_for(log, [shard])
+    roots = {r.name for r in root_rows}
+    row = row_named(all_rows, "Nextn Buffer (h_nextn)")
+    assert row.name not in roots and row.source == "log", row
+    assert _num(row.total) == round(20.01 / 1024, 2), row
+    assert _num(row.vram) == round(20.01 / 1024, 2), row
+    assert row.ram == "-" and row.disk == "-", row  # placed, not guessed
+    parent = row_named(all_rows, "RUNTIME")
+    assert _num(parent.total) == round((500.00 + 20.01) / 1024, 2), parent
+    # no item: a record's own words raise none, and no item names it
+    items = [s for r in all_rows for label, body in r.notes
+             for s in (label if label is not None else r.name.strip(), body)]
+    assert not any("Nextn" in s for s in items), items
 
 
 def test_total_is_sum_of_roots():
@@ -637,19 +664,19 @@ def test_placement_only_where_the_log_names_a_tensor():
     }
     facts["tensors"] = {"total": int(0.875 * 1024**3), "dev": 0,
                        "host": int(0.75 * 1024**3), "disk": 0, "count": 3}
-    rows = table_cells(mb.build_table(facts, no_color=True))
-    experts = rows["Experts"]
-    assert num(experts, "RAM GiB") == 0.50, experts
-    assert num(experts, "VRAM GiB") is None, experts
-    ffn = rows["Dense FFN"]
-    assert num(ffn, "RAM GiB") == 0.25, ("the group count must not multiply", ffn)
-    attn = rows["Attention"]
-    for col in ("VRAM GiB", "RAM GiB", "DISK GiB"):
-        assert num(attn, col) is None, ("never named: a dash, not an assumed device",
-                                        attn)
-    tens = rows["TENSORS"]
-    assert num(tens, "RAM GiB") == 0.75, tens
-    assert num(tens, "VRAM GiB") is None, tens
+    all_rows, _roots = mb.build_rows(facts)
+    experts = row_named(all_rows, "Experts")
+    assert _num(experts.ram) == 0.50, experts
+    assert _num(experts.vram) is None, experts
+    ffn = row_named(all_rows, "Dense FFN")
+    assert _num(ffn.ram) == 0.25, ("the group count must not multiply", ffn)
+    attn = row_named(all_rows, "Attention")
+    for cell in (attn.vram, attn.ram, attn.disk):
+        assert _num(cell) is None, ("never named: a dash, not an assumed device",
+                                    attn)
+    tens = row_named(all_rows, "TENSORS")
+    assert _num(tens.ram) == 0.75, tens
+    assert _num(tens.vram) is None, tens
 
 
 def test_lazy_read_lands_in_disk_column():
@@ -662,9 +689,10 @@ def test_lazy_read_lands_in_disk_column():
     }
     facts["tensors"] = {"total": int(1.00 * 1024**3), "dev": 0, "host": 0,
                        "disk": int(1.00 * 1024**3), "count": 1}
-    rows = table_cells(mb.build_table(facts, no_color=True))
-    assert num(rows["Embeddings"], "DISK GiB") == 1.00, rows["Embeddings"]
-    assert num(rows["Embeddings"], "VRAM GiB") is None, rows["Embeddings"]
+    all_rows, _roots = mb.build_rows(facts)
+    emb = row_named(all_rows, "Embeddings")
+    assert _num(emb.disk) == 1.00, emb
+    assert _num(emb.vram) is None, emb
 
 
 def test_layer_records_place_a_blocks_tensors():
@@ -695,19 +723,19 @@ def test_layer_records_place_a_blocks_tensors():
     }
     facts["tensors"] = {"total": int(1.125 * 1024**3), "dev": int(0.50 * 1024**3),
                        "host": int(0.625 * 1024**3), "disk": 0, "count": 4}
-    rows = table_cells(mb.build_table(facts, no_color=True))
-    assert num(rows["Attention"], "VRAM GiB") == 0.25, rows["Attention"]
-    assert num(rows["Dense FFN"], "VRAM GiB") == 0.25, rows["Dense FFN"]
-    mtp = rows["MTP"]
-    assert num(mtp, "RAM GiB") == 0.12, ("blk.2 is past the repeating layers,"
-                                           " so it takes the output record", mtp)
-    out = rows["Output"]
-    assert num(out, "RAM GiB") == 0.50, ("the output-layer record (layer 2 = CPU)"
-                                          " places output.weight", out)
-    assert out["Source"] == "GGUF + log", out
-    tens = rows["TENSORS"]
-    assert num(tens, "VRAM GiB") == 0.50, tens
-    assert num(tens, "RAM GiB") == 0.62, tens  # 0.125 + 0.50, both from layer records
+    all_rows, _roots = mb.build_rows(facts)
+    assert _num(row_named(all_rows, "Attention").vram) == 0.25
+    assert _num(row_named(all_rows, "Dense FFN").vram) == 0.25
+    mtp = row_named(all_rows, "MTP")
+    assert _num(mtp.ram) == 0.12, ("blk.2 is past the repeating layers,"
+                                    " so it takes the output record", mtp)
+    out = row_named(all_rows, "Output")
+    assert _num(out.ram) == 0.50, ("the output-layer record (layer 2 = CPU)"
+                                    " places output.weight", out)
+    assert out.source == "GGUF + log", out
+    tens = row_named(all_rows, "TENSORS")
+    assert _num(tens.vram) == 0.50, tens
+    assert _num(tens.ram) == 0.62, tens  # 0.125 + 0.50, both from layer records
 
 
 def test_output_layer_record_places_output_weights():
@@ -737,15 +765,15 @@ def test_output_layer_record_places_output_weights():
     }
     facts["tensors"] = {"total": int(1.50 * 1024**3), "dev": int(0.75 * 1024**3),
                        "host": 0, "disk": 0, "count": 5}
-    rows = table_cells(mb.build_table(facts, no_color=True))
-    out = rows["Output"]
-    assert num(out, "VRAM GiB") == 0.75, ("all three output names take the layer"
-                                            " 1 record", out)
-    assert out["Source"] == "GGUF + log", out["Source"]
+    all_rows, _roots = mb.build_rows(facts)
+    out = row_named(all_rows, "Output")
+    assert _num(out.vram) == 0.75, ("all three output names take the layer"
+                                     " 1 record", out)
+    assert out.source == "GGUF + log", out.source
     for name in ("Embeddings", "Other"):
-        row = rows[name]
-        for col in ("VRAM GiB", "RAM GiB", "DISK GiB"):
-            assert num(row, col) is None, (name, col, row)
+        row = row_named(all_rows, name)
+        for cell in (row.vram, row.ram, row.disk):
+            assert _num(cell) is None, (name, cell, row)
 
 
 def test_chatter_after_the_load_marker_is_not_parsed():
@@ -766,11 +794,11 @@ def test_chatter_after_the_load_marker_is_not_parsed():
         'srv  update_slots: all slots are idle',
         'load_tensors: layer   0 assigned to device CPU, is_swa = 0',
     ], levels=["info", "debug", "info", "debug", "debug"])
-    rows = table_cells(run_budget(log, [shard]))
-    att = rows["Attention"]
-    assert num(att, "VRAM GiB") == 0.25, ("the post-load CPU record did not"
-                                            " repartition it", att)
-    assert num(att, "RAM GiB") is None, att
+    all_rows, _roots = rows_for(log, [shard])
+    att = row_named(all_rows, "Attention")
+    assert _num(att.vram) == 0.25, ("the post-load CPU record did not"
+                                    " repartition it", att)
+    assert _num(att.ram) is None, att
 
 
 def test_a_second_run_reopens_the_scan():
@@ -792,13 +820,12 @@ def test_a_second_run_reopens_the_scan():
         'load_tensors: layer   0 assigned to device CPU, is_swa = 0',
         MODEL_LOADED,
     ], levels=["info", "debug", "info", "debug", "info", "debug", "info"])
-    out = run_budget(log, [shard])
     sel = mb.scan_log(log)
     assert (sel["chosen_pass"], sel["pass_total"]) == (2, 2), ("the scan stopped before run 2", sel)
-    rows = table_cells(out)
-    att = rows["Attention"]
-    assert num(att, "RAM GiB") == 0.25, ("run 2's layer record wins", att)
-    assert num(att, "VRAM GiB") is None, att
+    all_rows, _roots = rows_for(log, [shard])
+    att = row_named(all_rows, "Attention")
+    assert _num(att.ram) == 0.25, ("run 2's layer record wins", att)
+    assert _num(att.vram) is None, att
 
 
 def test_fit_record_after_the_marker_is_not_read():
@@ -1160,12 +1187,11 @@ def test_the_plain_buffer_needle_does_not_swallow_the_mmap_record():
         ' K (q8_0): 50.00 MiB, V (q8_0): 50.00 MiB',
         MODEL_LOADED,
     ])
-    out = run_budget(log, [shard])
-    rows = table_cells(out)
-    parent = rows["KV CACHE"]
-    assert num(parent, "DISK GiB") == round(13.60 / 1024, 2), parent
-    assert num(parent, "VRAM GiB") is None, parent
-    assert num(parent, "Total GiB") == round(13.60 / 1024, 2), parent
+    all_rows, _roots = rows_for(log, [shard])
+    parent = row_named(all_rows, "KV CACHE")
+    assert _num(parent.disk) == round(13.60 / 1024, 2), parent
+    assert _num(parent.vram) is None, parent
+    assert _num(parent.total) == round(13.60 / 1024, 2), parent
 
 
 def test_a_draft_contexts_mmap_record_is_the_drafts():
@@ -1193,20 +1219,20 @@ def test_a_draft_contexts_mmap_record_is_the_drafts():
         ' K (f16): 10.00 MiB, V (f16): 10.00 MiB',
         MODEL_LOADED,
     ])
-    out = run_budget(log, [shard])
-    rows = table_cells(out)
-    assert not any(n.startswith("mmap KV") for n in rows), rows
-    inst = [r for n, r in rows.items() if r["is_root"] is False and "Layers" in n]
+    all_rows, root_rows = rows_for(log, [shard])
+    roots = {r.name for r in root_rows}
+    assert not any(r.name.strip().startswith("mmap KV") for r in all_rows)
+    inst = [r for r in all_rows if r.name not in roots and "Layers" in r.name]
     assert len(inst) == 2, inst  # the target's and the draft's
     # each instance row carries its own context's split, not the other's
-    vr = sorted(x for x in (num(r, "VRAM GiB") for r in inst) if x is not None)
-    dk = sorted(x for x in (num(r, "DISK GiB") for r in inst) if x is not None)
+    vr = sorted(x for x in (_num(r.vram) for r in inst) if x is not None)
+    dk = sorted(x for x in (_num(r.disk) for r in inst) if x is not None)
     assert vr == [round(18.00 / 1024, 2), round(86.40 / 1024, 2)], vr
     assert dk == [round(2.00 / 1024, 2), round(13.60 / 1024, 2)], dk
-    parent = rows["KV CACHE"]
-    assert num(parent, "DISK GiB") == round((13.60 + 2.00) / 1024, 2), parent
-    assert num(parent, "VRAM GiB") == round((86.40 + 18.00) / 1024, 2), parent
-    assert num(parent, "Total GiB") == round((86.40 + 13.60 + 18.00 + 2.00) / 1024, 2), parent
+    parent = row_named(all_rows, "KV CACHE")
+    assert _num(parent.disk) == round((13.60 + 2.00) / 1024, 2), parent
+    assert _num(parent.vram) == round((86.40 + 18.00) / 1024, 2), parent
+    assert _num(parent.total) == round((86.40 + 13.60 + 18.00 + 2.00) / 1024, 2), parent
 
 
 def test_rotation_stays_on_device_under_file_backed_kv():
@@ -1228,13 +1254,12 @@ def test_rotation_stays_on_device_under_file_backed_kv():
         'init_rotation:       CUDA0 rotation buffer size =   1.25 MiB',
         MODEL_LOADED,
     ])
-    out = run_budget(log, [shard])
-    rows = table_cells(out)
-    rot = rows["Rotation Buffers"]
-    assert num(rot, "VRAM GiB") == round(1.25 / 1024, 2), rot
-    assert num(rot, "DISK GiB") is None, rot
-    parent = rows["KV CACHE"]
-    assert num(parent, "Total GiB") == round((86.40 + 13.60) / 1024, 2), parent
+    all_rows, _roots = rows_for(log, [shard])
+    rot = row_named(all_rows, "Rotation Buffers")
+    assert _num(rot.vram) == round(1.25 / 1024, 2), rot
+    assert _num(rot.disk) is None, rot
+    parent = row_named(all_rows, "KV CACHE")
+    assert _num(parent.total) == round((86.40 + 13.60) / 1024, 2), parent
 
 
 def test_kv_without_mmap_keeps_its_size_total():
@@ -1254,10 +1279,9 @@ def test_kv_without_mmap_keeps_its_size_total():
         'llama_kv_cache:      CUDA0 KV buffer size =  86.40 MiB',
         MODEL_LOADED,
     ])
-    out = run_budget(log, [shard])
-    rows = table_cells(out)
-    assert num(rows["KV CACHE"], "Total GiB") == round(100.0 / 1024, 2), rows
-    assert not any(n.startswith("mmap KV") for n in rows), rows
+    all_rows, _roots = rows_for(log, [shard])
+    assert _num(row_named(all_rows, "KV CACHE").total) == round(100.0 / 1024, 2)
+    assert not any(r.name.strip().startswith("mmap KV") for r in all_rows)
 
 
 def test_quoted_mmap_kv_is_not_parsed():
@@ -1317,13 +1341,13 @@ def test_dashes_not_zeros():
                         "size": 100.0, "v_mib": 0.0, "seqs": "1/1", "cells": 100000}]
     facts["kv_mib"] = 100.0
     facts["kv_place"] = None
-    out = mb.build_table(facts, no_color=True)
-    rows = table_cells(out)
-    assert "MoE CACHE" not in rows, out  # the log never printed a MoE cache line
-    assert rows["KV CACHE"]["VRAM GiB"] == "-", rows["KV CACHE"]
-    assert "  Rotation Buffers" not in out, out  # no rotation record in this log
-    for col in ("VRAM GiB", "RAM GiB", "DISK GiB"):
-        assert rows["TENSORS"][col] == "-", (col, rows["TENSORS"])
+    all_rows, _roots = mb.build_rows(facts)
+    names = {r.name.strip() for r in all_rows}
+    assert "MoE CACHE" not in names, sorted(names)  # the log never printed a MoE cache line
+    assert row_named(all_rows, "KV CACHE").vram == "-"
+    assert "Rotation Buffers" not in names  # no rotation record in this log
+    tens = row_named(all_rows, "TENSORS")
+    assert tens.vram == "-" and tens.ram == "-" and tens.disk == "-", tens
 
 
 def test_the_frame_names_no_pass():
@@ -1408,33 +1432,35 @@ def test_recurrent_state_one_buffer_folds_to_the_row():
     figure came from. Two buffers, or one that does not fill its parent, stay
     listed as the parts they are, and then the parent names no source at all.
     """
-    def render(name, msgs):
+    def frame(name, msgs):
         shard = make_gguf(tmp("rs_%s.gguf" % name),
                           [("token_embd.weight", (4096, 256), I8, 0)])
         log = make_log_lines(tmp("rs_%s.log" % name), msgs)
-        out = run_budget(log, [shard])
-        return out, table_cells(out)
+        return rows_for(log, [shard])[0]
 
-    one, rows = render("one", [
+    one = frame("one", [
         LOAD_PASS_MMAP,
         'llama_memory_recurrent: size = 100.00 MiB',
         'llama_memory_recurrent: CUDA0 RS buffer size = 100.00 MiB',
         MODEL_LOADED,
     ])
-    assert "RS Buffer" not in one, one
-    assert rows["RECURRENT STATE"]["Source"] == "log", one
+    # the fold dropped the buffer's own row: no row carries it, and the row
+    # that stays is a leaf keeping the child's record as its Source
+    assert not any("RS Buffer" in r.name for r in one), [r.name for r in one]
+    assert row_named(one, "RECURRENT STATE").source == "log"
 
-    two, rows = render("two", [
+    two = frame("two", [
         LOAD_PASS_MMAP,
         'llama_memory_recurrent: size = 150.00 MiB',
         'llama_memory_recurrent: CUDA0 RS buffer size = 100.00 MiB',
         'llama_memory_recurrent: CPU RS buffer size = 50.00 MiB',
         MODEL_LOADED,
     ])
-    assert "  RS Buffer (CUDA0)" in two and "  RS Buffer (CPU)" in two, two
+    row_named(two, "RS Buffer (CUDA0)")   # raises if the fold did not happen
+    row_named(two, "RS Buffer (CPU)")
     # with both buffers listed under it, the parent states no source: those rows
     # are the records it sums
-    assert rows["RECURRENT STATE"]["Source"] == "", rows["RECURRENT STATE"]
+    assert row_named(two, "RECURRENT STATE").source == ""
 
 
 def test_rows_with_sub_rows_state_no_source():
@@ -1454,19 +1480,16 @@ def test_rows_with_sub_rows_state_no_source():
                          "size": 50.0, "v_mib": 0.0, "seqs": "1/1", "cells": 100000}]
     facts["kv_mib"] = 150.0
     facts["kv_place"] = None
-    out = mb.build_table(facts, no_color=True)
-    rows = table_cells(out)
-    assert rows["KV CACHE"]["Source"] == "", rows["KV CACHE"]
-    assert rows["TENSORS"]["Source"] == "", rows["TENSORS"]
+    all_rows, root_rows = mb.build_rows(facts)
+    assert row_named(all_rows, "KV CACHE").source == ""
+    assert row_named(all_rows, "TENSORS").source == ""
     # the instances' own Source cells, which the root row no longer restates
-    for n in ("1 Layers (100K: f16)",):
-        assert rows[n]["Source"] == "log", (n, out)
-    # the rule over the whole frame: the rows printing no Source are exactly
+    assert row_named(all_rows, "1 Layers (100K: f16)").source == "log"
+    # the rule over the whole frame: the rows carrying no Source are exactly
     # the root categories, plus TOTAL (not a category, so it names no source).
-    blank = sorted(n for n, r in rows.items() if r["Source"] == "")
-    roots = sorted(n for n, r in rows.items()
-                   if r["is_root"] or n == "TOTAL")
-    assert blank == roots, (blank, roots, out)
+    blank = sorted(r.name.strip() for r in all_rows if r.source == "")
+    roots = sorted(r.name.strip() for r in root_rows) + ["TOTAL"]
+    assert blank == roots, (blank, roots)
 
 
 def test_row_titles_spell_their_level():
@@ -1726,10 +1749,11 @@ def test_the_other_row_names_its_unclassified_tensors():
     }
     facts["tensors"] = {"total": int(1.00 * 1024**3) + int(0.012 * 1024**3),
                        "dev": 0, "host": 0, "disk": 0, "count": 2}
+    all_rows, _roots = mb.build_rows(facts)
+    other = row_named(all_rows, "Other")
+    assert other.count == "2", other
+    assert other.source == "GGUF + log", other
     out = mb.build_table(facts, no_color=True)
-    rows = table_cells(out)
-    assert rows["Other"]["Tensors"] == "2", out
-    assert rows["Other"]["Source"] == "GGUF + log", out
     assert not any("WARNING" in ln for ln in out.splitlines()), out
 
 
@@ -1989,11 +2013,11 @@ def test_an_unread_fit_row_prints_a_dash_naming_it():
     fit = (mb.scan_log(log)["log_facts"]["fit"] or {})
     assert fit.get("unparsed_rows") == 1, fit
     assert len(fit.get("rows", [])) == 1, fit
-    out = run_budget(log, [shard])
-    row = table_cells(out)["Compute Buffer"]
-    assert row["Source"] == "log fit (1 row unread)", out
-    assert num(row, "VRAM GiB") is None, row  # the unread row's figure: a dash
-    host_mib = num(row, "RAM GiB")
+    all_rows, _roots = rows_for(log, [shard])
+    row = row_named(all_rows, "Compute Buffer")
+    assert row.source == "log fit (1 row unread)", row
+    assert _num(row.vram) is None, row  # the unread row's figure: a dash
+    host_mib = _num(row.ram)
     assert host_mib is not None and abs(host_mib - 90.0 / 1024) < 0.005, row
 
 
@@ -2027,14 +2051,14 @@ def test_a_plain_fit_block_hosts_its_compute_in_the_ram_cell():
     with open(log, "w") as f:
         for i, l in enumerate(lines):
             f.write("0.00.%03d.%03d I %s\n" % (i, i, l))
-    out = run_budget(log, [shard])
-    fit = table_cells(out)["Compute Buffer"]
-    assert fit["Source"] == "log fit", out
-    for col, want in (("Total GiB", 8990.0 + 90.0), ("VRAM GiB", 8990.0),
-                      ("RAM GiB", 90.0)):
-        got = num(fit, col)
-        assert got is not None, (col, fit)
-        assert abs(got - want / 1024) < 0.005, (col, fit)
+    all_rows, _roots = rows_for(log, [shard])
+    fit = row_named(all_rows, "Compute Buffer")
+    assert fit.source == "log fit", fit
+    for cell, want in ((fit.total, 8990.0 + 90.0), (fit.vram, 8990.0),
+                       (fit.ram, 90.0)):
+        got = _num(cell)
+        assert got is not None, (cell, fit)
+        assert abs(got - want / 1024) < 0.005, (cell, fit)
 
 
 def test_a_quoted_fit_block_in_prompt_text_opens_no_block():
@@ -2410,7 +2434,8 @@ def test_locate_gguf_split_multi_file():
 def test_every_rows_total_equals_vram_plus_ram_plus_disk():
     """For every row, Total GiB = VRAM GiB + RAM GiB + DISK GiB.
 
-    A dash is a zero, and a `<=` mark is read off the cell. The equality
+    A dash is a zero; the `<=` mark lives in the row's `max_cols`, not its
+    cell, so the equality is checked on the cells as built. The equality
     holds within a cent: a parent's cells are its children's bytes summed
     once, so its Total can print a cent above or below the sum of its
     own column cells.
@@ -2444,20 +2469,19 @@ def test_every_rows_total_equals_vram_plus_ram_plus_disk():
     facts["lora_tensors"] = {}
     facts["lora_buf"] = [("CUDA0", 304.0)]
     facts["lora_count"] = 512
-    out = mb.build_table(facts, no_color=True)
-    rows = table_cells(out)
-    for name, row in rows.items():
-        total = num(row, "Total GiB")
-        vram = num(row, "VRAM GiB")
-        ram = num(row, "RAM GiB")
-        disk = num(row, "DISK GiB")
+    all_rows, _roots = mb.build_rows(facts)
+    for row in all_rows:
+        total = _num(row.total)
+        vram = _num(row.vram)
+        ram = _num(row.ram)
+        disk = _num(row.disk)
         if total is None:
             continue  # a dash Total: the row has no figure to check
         vram = 0.0 if vram is None else vram
         ram = 0.0 if ram is None else ram
         disk = 0.0 if disk is None else disk
         assert abs(total - (vram + ram + disk)) <= 0.02, \
-               (name, total, vram, ram, disk, row)
+               (row.name, total, vram, ram, disk, row)
 
 
 def test_lora_block_prints_its_own_total():
@@ -2531,16 +2555,16 @@ def test_lora_row_not_folded_into_tensors():
         "llama_adapter_lora_init_impl: loaded 4 tensors from lora file",
         MODEL_LOADED,
     ])
-    out = run_budget(log, [])
-    rows = table_cells(out)
+    all_rows, _roots = rows_for(log, [])
     # the model's TENSORS row holds the model's bytes only
-    assert rows["TENSORS"]["Tensors"] == "1", out
-    assert num(rows["TENSORS"], "Total GiB") == 0.50, out
+    tens = row_named(all_rows, "TENSORS")
+    assert tens.count == "1"
+    assert _num(tens.total) == 0.50
     # the LoRA is its own root row, with its own total
-    assert "LoRA ADAPTER" in rows, list(rows)
-    assert num(rows["LoRA ADAPTER"], "Total GiB") == 0.30, out
+    lora = row_named(all_rows, "LoRA ADAPTER")
+    assert _num(lora.total) == 0.30
     # and the TOTAL row sums both
-    assert num(rows["TOTAL"], "Total GiB") == 0.80, out
+    assert _num(row_named(all_rows, "TOTAL").total) == 0.80
 
 
 def test_lora_placement_from_records():
@@ -2573,13 +2597,12 @@ def test_lora_placement_from_records():
         "llama_adapter_lora_init_impl: loaded 4 tensors from lora file",
         MODEL_LOADED,
     ])
-    out = run_budget(log, [])
-    rows = table_cells(out)
+    all_rows, _roots = rows_for(log, [])
+    lora = row_named(all_rows, "LoRA ADAPTER")
     # the LoRA's VRAM cell holds the buffer-size figure
-    assert num(rows["LoRA ADAPTER"], "VRAM GiB") == 0.30, out
+    assert _num(lora.vram) == 0.30, lora
     # and its RAM and DISK cells are dashes
-    assert rows["LoRA ADAPTER"]["RAM GiB"] == "-", out
-    assert rows["LoRA ADAPTER"]["DISK GiB"] == "-", out
+    assert lora.ram == "-" and lora.disk == "-", lora
 
 
 def test_lora_no_max_mark_no_footnote():
@@ -2611,15 +2634,14 @@ def test_lora_no_max_mark_no_footnote():
         "llama_adapter_lora_init_impl: loaded 4 tensors from lora file",
         MODEL_LOADED,
     ])
-    out = run_budget(log, [])
-    rows = table_cells(out)
-    # no `<=` mark on the LoRA's cells
-    for col in ("Total GiB", "VRAM GiB", "RAM GiB", "DISK GiB"):
-        assert not rows["LoRA ADAPTER"][col].startswith("<="), \
-               (col, rows["LoRA ADAPTER"][col], out)
-    # and no footnote item names the LoRA
-    assert "LoRA" not in out.split("How to read the table:")[1] \
-        if "How to read the table:" in out else True, out
+    all_rows, _roots = rows_for(log, [])
+    lora = row_named(all_rows, "LoRA ADAPTER")
+    # no `<=` mark on the LoRA's cells: the mark lives in max_cols, not the cell
+    assert not lora.max_cols, lora
+    # and no footnote item names the LoRA: items are raised by the rows themselves
+    items = [s for r in all_rows for label, body in r.notes
+             for s in (label if label is not None else r.name.strip(), body)]
+    assert not any("LoRA" in s for s in items), items
 
 
 def test_no_lora_prints_no_lora_row():
