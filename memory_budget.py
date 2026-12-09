@@ -1608,19 +1608,23 @@ class Facts(TypedDict):
     Every value is a record's figure or a derivation's arithmetic, and a figure
     no source states is None - never 0, never a guess - which is why the
     placement and byte cells are marked optional here: an optional cell beside
-    a marked one is what the log measured. `chosen_pass` and `log_facts` are
-    the scan's own records (see `scan_log`) a row quotes for its wording; the
-    rest are figures, in bytes where the row sums them and in MiB where the
-    log stated them.
+    a marked one is what the log measured. No scan record travels through this
+    dict: the raw pass and log dicts stay behind the seam, and every shape a
+    row builder reads is one of these keys. The figures are in bytes where the
+    row sums them and in MiB where the log stated them.
     """
     categories: dict[str, dict[str, int]]  # per tensor-type category: bytes, placement split, counts
     tensors: dict[str, int]                # the same, summed over every category
     kv_rows: list                  # one entry per KV instance: cells, quants, size
     kv_mib: float                  # summed over those rows
     kv_place: str | None
+    kv_mmap: bool                 # the pass states LLAMA_KV_MMAP_DIR's file-backed record
+    kv_mmap_rows: list            # per KV instance of that split: the `size =` record's fields + dev/host/disk MiB
+    rotation: list                # the pass's (device, MiB) rotation buffer pairs
     rot_mib: float
     recur_mib: float | None
     recur_place: str | None
+    rs_rows: list                 # the pass's (device, MiB) RS buffer pairs with a stated size
     compute_rows: list           # one entry per context's sched_reserve pair: name, dev, host MiB
     fit_compute_dev: float | None  # the fit record's compute column: read only when the pass states no reserve
     fit_compute_host: float | None
@@ -1628,6 +1632,7 @@ class Facts(TypedDict):
     nextn_mib: float | None      # the h_nextn buffer's size, from its own record
     nextn_place: str | None
     moe: dict | None               # host experts and the cache: two facts, one row
+    proj_nt: int | None            # the log's n_tensors record for the projector's tensors
     proj_total_mib: float | None
     proj_model_mib: float | None
     proj_compute_mib: float | None
@@ -1635,6 +1640,7 @@ class Facts(TypedDict):
     proj_tensors: dict
     draft_bytes: int | None        # the second model's file bytes, None when there is none
     draft_tensors: dict
+    draft_ctx: bool               # the log builds a draft context from that file
     lora_bytes: int | None       # the LoRA adapter's file bytes, None when there is none
     lora_tensors: dict
     lora_buf: list               # per-device buffer sizes from the log
@@ -1642,8 +1648,6 @@ class Facts(TypedDict):
     ssm_bytes: int                 # derived: one layer's pool, worst case (prints `<=`)
     cublas_bytes: int              # derived: the log's CUDA ARCHS, max stream count
     cc: float | None               # CUDA compute capability: no cc, no cuBLAS row
-    chosen_pass: dict
-    log_facts: dict
 
 
 def _tensor_placement(chosen: dict) -> dict:
@@ -1807,6 +1811,41 @@ def _fit_figures(whole: dict) -> tuple:
             int((whole["fit"] or {}).get("unparsed_rows") or 0))
 
 
+def _kv_mmap_split(chosen: dict) -> tuple[bool, list]:
+    """The file-backed KV split of the chosen pass, as row-ready figures.
+
+    Returns (states_mmap, rows): pairs each cache's buffer and mmap records
+    with its own `size =` record - the records print before the cache's size
+    line, so accumulate them and hand them to the next size record - grouped
+    by context so one context's records never pair with another's. Each row
+    carries the `size =` record's own fields beside its dev/host/disk MiB
+    split: buffer records place by their own label, and the mmap file's bytes
+    are disk (the file pads every tensor to a 4 KiB page).
+    """
+    seq = chosen.get("kv_seq") or []
+    if not any(e[0] == "mmap" for e in seq):
+        return False, []
+    by_ctx: dict = {}
+    for e in seq:
+        by_ctx.setdefault(e[1], []).append(e)
+    rows = []
+    for _ctx in sorted(by_ctx):
+        pend, disk = [], 0.0
+        for e in by_ctx[_ctx]:
+            kind = e[0]
+            if kind == "buf":
+                pend.append((e[2], e[3]))
+            elif kind == "mmap":
+                disk += e[2]
+            else:
+                rec = e[2]
+                dev = sum(m for lab, m in pend if place_of(lab) == "device")
+                host = sum(m for lab, m in pend if place_of(lab) == "host")
+                rows.append({**rec, "dev": dev, "host": host, "disk": disk})
+                pend, disk = [], 0.0
+    return True, rows
+
+
 def _context_rows(chosen: dict, whole: dict) -> dict:
     kv_rows = [e[2] for e in chosen.get("kv_seq", []) if e[0] == "size"]
     kv_mib = sum(r["size"] for r in kv_rows)
@@ -1906,8 +1945,9 @@ def gather_facts(L, resolved: Resolved, headers: Headers) -> Facts:
     Takes the Resolved and Headers that main() located and read - the second
     model's files, and the per-kind tensors and fields - and returns the facts
     dict that build_table reads: the TENSORS categories and their sums, the
-    KV / recurrent / MoE / projector / draft rows, the fit and scratch
-    figures, and the chosen pass + whole log.
+    KV / recurrent / MoE / projector / draft rows, and the fit and scratch
+    figures. The scan's raw pass and log dicts stay behind this seam: every
+    shape a row builder reads is a key of the returned Facts.
     """
     whole = L["log_facts"]
     gguf_tensors, gguf_fields = headers.model, headers.fields
@@ -1920,6 +1960,7 @@ def gather_facts(L, resolved: Resolved, headers: Headers) -> Facts:
     ctx = _context_rows(chosen, whole)
     proj = _projector(chosen, whole, resolved, headers)
     scratch = _scratch(whole, gguf_fields)
+    kv_mmap, kv_mmap_rows = _kv_mmap_split(chosen)
 
     draft_files = resolved.draft
     draft_bytes = sum(os.path.getsize(p) for p, _r in draft_files) if draft_files else None
@@ -1929,22 +1970,26 @@ def gather_facts(L, resolved: Resolved, headers: Headers) -> Facts:
         "categories": categories,
         "tensors": tensors,
         "kv_rows": ctx["kv_rows"], "kv_mib": ctx["kv_mib"], "kv_place": ctx["kv_place"],
+        "kv_mmap": kv_mmap, "kv_mmap_rows": kv_mmap_rows,
+        "rotation": chosen.get("rotation") or [],
         "rot_mib": ctx["rot_mib"],
         "recur_mib": ctx["recur_mib"], "recur_place": ctx["recur_place"],
+        "rs_rows": [(label, size) for label, size in chosen.get("rs_buffer", []) if size],
         "compute_rows": ctx["compute_rows"],
         "fit_compute_dev": ctx["fit_compute_dev"], "fit_compute_host": ctx["fit_compute_host"],
         "fit_unread_rows": ctx["fit_unread_rows"],
         "nextn_mib": nextn_mib, "nextn_place": nextn_place,
         "moe": chosen.get("moe"),
+        "proj_nt": chosen.get("mtmd_nt"),
         "proj_total_mib": proj["proj_total_mib"], "proj_model_mib": proj["proj_model_mib"],
         "proj_compute_mib": proj["proj_compute_mib"], "proj_place": proj["proj_place"],
         "proj_tensors": proj["proj_tensors"],
         "draft_bytes": draft_bytes, "draft_tensors": proj["draft_tensors"],
+        "draft_ctx": bool(whole.get("draft_ctx")),
         "lora_bytes": proj["lora_bytes"], "lora_tensors": proj["lora_tensors"],
         "lora_buf": proj["lora_buf"], "lora_count": proj["lora_count"],
         "ssm_bytes": scratch["ssm_bytes"], "cublas_bytes": scratch["cublas_bytes"],
         "cc": scratch["cc"],
-        "chosen_pass": chosen, "log_facts": whole,
     }
 
 
@@ -2446,14 +2491,13 @@ def _moe_block(facts):
 
 
 def _projector_block(facts):
-    chosen = facts["chosen_pass"]
     proj_total_mib = facts["proj_total_mib"]
     proj_model_mib = facts["proj_model_mib"]
     proj_compute_mib = facts["proj_compute_mib"]
     if not (proj_total_mib or proj_model_mib):
         return None
     proj_place = facts["proj_place"]
-    subs = _projector_subs(chosen, facts, proj_place, proj_model_mib, proj_compute_mib)
+    subs = _projector_subs(facts, proj_place, proj_model_mib, proj_compute_mib)
     # With children the parent is their sum: the log's `[mtmd] estimated
     # worst-case memory usage of mmproj` record states that same figure (a
     # run's figure = its tensors + compute), so a parent naming itself as an
@@ -2468,11 +2512,11 @@ def _projector_block(facts):
     return _mib(parent_mib), [parent] + subs
 
 
-def _projector_subs(chosen, facts, proj_place, proj_model_mib, proj_compute_mib):
+def _projector_subs(facts, proj_place, proj_model_mib, proj_compute_mib):
     subs = []
     if proj_model_mib:
         subs.append(_fmt_row("  Projector Tensors",
-                             chosen.get("mtmd_nt") or len(facts["proj_tensors"]) or None,
+                             facts["proj_nt"] or len(facts["proj_tensors"]) or None,
                              _mib(proj_model_mib), None,
                              _place(_mib(proj_model_mib), proj_place, "host"), None,
                              "GGUF + log"))
@@ -2490,7 +2534,7 @@ def _draft_block(facts):
     # "draft" only when the log itself builds a draft context from that file;
     # otherwise it is a second model GGUF, and calling it a draft would be
     # this script's guess, not the log's fact.
-    second = "DRAFT" if facts["log_facts"].get("draft_ctx") else "2ND MODEL"
+    second = "DRAFT" if facts["draft_ctx"] else "2ND MODEL"
     row = _fmt_row(second, len(draft_tensors) or None, _gib(draft_bytes),
                    None, None, None, "GGUF")
     return _gib(draft_bytes), [row]
@@ -2546,14 +2590,15 @@ def _kv_sub_rows(kv_rows, kv_place):
             for r in kv_rows]
 
 
-def _rot_sub_row(chosen, rot_mib):
-    if not chosen.get("rotation"):
+def _rot_sub_row(facts):
+    rotation = facts["rotation"]
+    if not rotation:
         return None
     # init_rotation buffers come from llama-kv-cache.cpp: they belong
     # to the cache, not to the recurrent state.
-    rot_dev = _place_sum(chosen["rotation"], "device")
-    rot_host = _place_sum(chosen["rotation"], "host")
-    return _fmt_row("  Rotation Buffers", None, _mib(rot_mib),
+    rot_dev = _place_sum(rotation, "device")
+    rot_host = _place_sum(rotation, "host")
+    return _fmt_row("  Rotation Buffers", None, _mib(facts["rot_mib"]),
                     _mib(rot_dev) or None, _mib(rot_host) or None, None,
                     "log")
 
@@ -2568,40 +2613,23 @@ def _kv_block_mmap(facts):
     `size =` records; each one's bytes split between its device buffer record's
     VRAM/RAM cell and the file's DISK cell, and the printed total is the
     records' sum - above the raw `size =` figure, because the file pads every
-    tensor to a page. The parent sums the rows. Every figure is record-stated,
-    so no cell carries the `<=` mark and the footnote raises no item here.
+    tensor to a page. The pairing of each cache's buffer and mmap records with
+    its own `size =` record is the gather step's work (`_kv_mmap_split`): this
+    builder reads the split rows and sums them. The parent sums the rows. Every
+    figure is record-stated, so no cell carries the `<=` mark and the footnote
+    raises no item here.
     """
-    chosen = facts["chosen_pass"]
-    # Pair each cache's buffer and mmap records with its own `size =` record:
-    # the records print before the cache's size line, so accumulate them and
-    # hand them to the next size record. Grouped by context so one context's
-    # records never pair with another's.
-    by_ctx = {}
-    for e in chosen.get("kv_seq") or []:
-        by_ctx.setdefault(e[1], []).append(e)
     subs = []
     sums = {"device": 0.0, "host": 0.0, "disk": 0.0}
-    for _ctx in sorted(by_ctx):
-        pend, disk = [], 0.0
-        for e in by_ctx[_ctx]:
-            kind = e[0]
-            if kind == "buf":
-                pend.append((e[2], e[3]))
-            elif kind == "mmap":
-                disk += e[2]
-            else:
-                rec = e[2]
-                dev = sum(m for lab, m in pend if place_of(lab) == "device")
-                host = sum(m for lab, m in pend if place_of(lab) == "host")
-                total = dev + host + disk
-                subs.append(_fmt_row(_kv_instance_name(rec), None, _mib(total),
-                                     _mib(dev) or None, _mib(host) or None,
-                                     _mib(disk) or None, "log"))
-                sums["device"] += dev
-                sums["host"] += host
-                sums["disk"] += disk
-                pend, disk = [], 0.0
-    rot = _rot_sub_row(chosen, facts["rot_mib"])
+    for r in facts["kv_mmap_rows"]:
+        dev, host, disk = r["dev"], r["host"], r["disk"]
+        subs.append(_fmt_row(_kv_instance_name(r), None, _mib(dev + host + disk),
+                             _mib(dev) or None, _mib(host) or None,
+                             _mib(disk) or None, "log"))
+        sums["device"] += dev
+        sums["host"] += host
+        sums["disk"] += disk
+    rot = _rot_sub_row(facts)
     if rot:
         subs.append(rot)
     total = sums["device"] + sums["host"] + sums["disk"]
@@ -2614,14 +2642,12 @@ def _kv_block_mmap(facts):
 
 def _kv_block(facts):
     kv_mib, kv_place = facts["kv_mib"], facts["kv_place"]
-    chosen = facts["chosen_pass"]
-    has_mmap = any(e[0] == "mmap" for e in chosen.get("kv_seq") or [])
-    if not kv_mib and not has_mmap:
+    if not kv_mib and not facts["kv_mmap"]:
         return None
-    if has_mmap:
+    if facts["kv_mmap"]:
         return _kv_block_mmap(facts)
     subs = _kv_sub_rows(facts["kv_rows"], kv_place)
-    rot = _rot_sub_row(chosen, facts["rot_mib"])
+    rot = _rot_sub_row(facts)
     if rot:
         subs.append(rot)
     # No source on this row: it is its instances' rows added up, and each of
@@ -2637,8 +2663,7 @@ def _recur_block(facts):
     recur_mib, recur_place = facts["recur_mib"], facts["recur_place"]
     if not recur_mib:
         return None
-    chosen = facts["chosen_pass"]
-    rs_rows = [(label, size) for label, size in chosen.get("rs_buffer", []) if size]
+    rs_rows = facts["rs_rows"]
     parent = _fmt_row("RECURRENT STATE", None, _mib(recur_mib),
                       _place(_mib(recur_mib), recur_place, "device"),
                       _place(_mib(recur_mib), recur_place, "host"), None,
