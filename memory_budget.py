@@ -26,9 +26,10 @@ Usage:
 
     <log> is required. Shards are optional: explicit args > located from the
     log's local paths (expanded to their split siblings). A bad flag, a missing
-    file, or an unlocatable model exits non-zero. --sort-column orders the root
-    rows by its column, largest first; a dash cell sinks below every figure,
-    and the default (total) prints the order the table has always printed.
+    file, or an unlocatable model exits non-zero. --sort-column orders the
+    table's rows - the roots and the children under them - by its column,
+    largest first; a dash cell sinks below every figure. The default (total)
+    ranks both, keeping the root order the table has always printed.
 """
 import argparse
 import json
@@ -1595,8 +1596,9 @@ def parse_args(argv: list) -> "argparse.Namespace":
                         help="suppress the Source column (each row's provenance)")
     parser.add_argument("--sort-column", choices=("total", "vram", "ram", "disk"),
                         default="total",
-                        help="sort the root rows by this column, largest first; "
-                             "a dash cell sinks below every figure (default: total)")
+                        help="sort the table's rows - roots and their children - "
+                             "by this column, largest first; a dash cell sinks "
+                             "below every figure (default: total)")
     parser.add_argument("log", nargs="?",
                         help="path to the llama.cpp verbose log (required)")
     parser.add_argument("shards", nargs="*",
@@ -2876,23 +2878,28 @@ def _runtime_block(facts):
 
 
 def _sort_blocks(blocks: list, sort_column: str) -> None:
-    """Order the blocks' root rows by `sort_column`, largest first, in place.
+    """Order the blocks' rows by `sort_column`, largest first, in place: the
+    root rows and the children under them, each parent staying first.
 
-    The key is the root row's printed cell in that column, with the block's
-    exact total bytes as the tie-break. Rounding a cell to two decimals is
-    monotonic, so a cell never inverts two distinct totals, and cells that
-    round alike fall back to the exact figure - which is why the `total`
-    column prints the order the table has always printed, bit for bit. A dash
-    cell keys below every figure and sinks to the bottom of the root rows:
-    it claims no quantity to rank.
+    The key is a row's printed cell in that column. The root rows carry the
+    block's exact total bytes as their tie-break - which is why the `total`
+    column prints the order the root rows have always printed, bit for bit -
+    while a child carries no exact figure of its own, so rows that round
+    alike keep the order they were built. Rounding a cell to two decimals is
+    monotonic, so a cell never inverts two distinct totals. A dash cell keys
+    below every figure and sinks to the bottom - of the root rows, and of the
+    children under each parent: it claims no quantity to rank.
     """
     idx = SORT_COLS[sort_column]
 
-    def key(b):
-        cell = b[1][0].cell(idx)
-        return (float(cell) if cell != "-" else float("-inf"), b[0])
+    def rank(cell):
+        return float(cell) if cell != "-" else float("-inf")
 
-    blocks.sort(key=key, reverse=True)
+    for _g, rows in blocks:
+        head, rest = rows[0], rows[1:]
+        rest.sort(key=lambda r: rank(r.cell(idx)), reverse=True)
+        rows[:] = [head] + rest
+    blocks.sort(key=lambda b: (rank(b[1][0].cell(idx)), b[0]), reverse=True)
 
 
 def build_rows(facts: Facts, sort_column: str = "total"):
@@ -2900,8 +2907,9 @@ def build_rows(facts: Facts, sort_column: str = "total"):
 
     Returns (all_rows, root_rows): every row of the table (including the
     TOTAL row) and the root rows (one per block). `sort_column` orders the
-    root rows by its column, largest first; the default prints the order the
-    table has always printed. A test reads a Row's fields directly - name,
+    table's rows - the roots and the children under them - by its column,
+    largest first; the default keeps the root order the table has always
+    printed. A test reads a Row's fields directly - name,
     count, total, vram, ram, disk, source, max_cols - without parsing the
     rendered text; build_table is the render step, and it is unchanged.
     """
@@ -2932,8 +2940,9 @@ def build_table(facts: Facts, no_color: bool = False, no_footer: bool = False,
     The facts are the parsed + computed figures the table reads: the TENSORS
     categories and their sums, the KV / recurrent / MoE / projector / draft
     rows, the fit and scratch figures, and the chosen pass + whole log.
-    `sort_column` orders the root rows by its column, largest first; the
-    default prints the order the table has always printed. The printed table
+    `sort_column` orders the table's rows - roots and their children - by its
+    column, largest first; the default keeps the root order the table has
+    always printed. The printed table
     - header line, rows, TOTAL, and (unless no_footer) the footnote - is
     returned as a string; this function prints nothing, so a test can feed a
     facts dict and check the rows without a log, a GGUF, or a full render.

@@ -2634,7 +2634,8 @@ def _sort_facts(kv_place, kv_mib=409.6):
     0.25 GiB VRAM / 0.25 GiB RAM, while the KV row (0.40 GiB) states one
     place only - so a VRAM or RAM sort flips the two rows. Its TENSORS
     children - Embeddings 0.50 GiB with no placement, Attention 0.25 GiB on
-    VRAM - print in Total order, an order a VRAM sort would have reordered.
+    VRAM - rank alike under the Total sort, and a VRAM sort reorders them:
+    Embeddings states no VRAM, so its dash sinks below Attention's figure.
     """
     f = base_facts()
     f["categories"] = {
@@ -2654,13 +2655,14 @@ def _sort_facts(kv_place, kv_mib=409.6):
 
 def test_sort_column_vram_orders_root_rows():
     """--sort-column vram orders the root rows by their VRAM cell, largest
-    first, and leaves each block's children in the order they were built."""
+    first, and ranks the children under them alike: Embeddings states no
+    VRAM, so its dash sinks below Attention's 0.25 GiB."""
     all_rows, _roots = mb.build_rows(_sort_facts("device"), "vram")
     assert _root_names(all_rows) == ["KV CACHE", "TENSORS"]
     kids = [r.name for r in all_rows if r.name.startswith("  ")]
-    # Embeddings states no VRAM, so a VRAM sort of the children would print
-    # Attention above it; the built Total order stands.
-    assert kids == ["  Embeddings", "  Attention"], kids
+    # The children rank by VRAM too: Attention's 0.25 GiB above Embeddings's
+    # dash - the built Total order (Embeddings first) does not stand.
+    assert kids == ["  Attention", "  Embeddings"], kids
 
 
 def test_sort_column_ram_orders_root_rows():
@@ -2701,6 +2703,21 @@ def test_default_sort_is_the_total_order():
     assert [r.name for r in default] == [r.name for r in explicit]
     assert [r.name for r in default] == ["TENSORS", "  Embeddings",
                                          "  Attention", "KV CACHE", "TOTAL"]
+
+
+def test_default_sort_ranks_children_too():
+    """The default Total sort ranks the children under their parents, not just
+    the roots: RUNTIME's children are built Nextn (0.06 GiB) before SSM
+    (0.25 GiB), and the Total sort prints SSM above Nextn."""
+    f = base_facts()
+    f["categories"] = {}
+    f["tensors"] = {"total": 0, "dev": 0, "host": 0, "disk": 0, "count": 0}
+    f["nextn_mib"] = 61.44        # 0.06 GiB
+    f["nextn_place"] = "device"
+    f["ssm_bytes"] = 268435456    # 0.25 GiB
+    default, _ = mb.build_rows(f)
+    kids = [r.name.strip() for r in default if r.name.startswith("  ")]
+    assert kids == ["SSM Scratch", "Nextn Buffer (h_nextn)"]
 
 
 def test_sort_column_total_tie_break_keeps_the_exact_order():
