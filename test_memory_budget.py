@@ -2665,6 +2665,18 @@ def test_sort_column_vram_orders_root_rows():
     assert kids == ["  Attention", "  Embeddings"], kids
 
 
+def test_sort_column_name_orders_rows_alphabetically():
+    """`name` orders the rows alphabetically, not by figure: KV CACHE prints
+    above TENSORS (K before T) where the Total order prints TENSORS first,
+    and the children rank by name - Attention above Embeddings - with the
+    parent itself staying first and TOTAL last."""
+    all_rows, _roots = mb.build_rows(_sort_facts("device"), "name")
+    assert _root_names(all_rows) == ["KV CACHE", "TENSORS"]
+    kids = [r.name for r in all_rows if r.name.startswith("  ")]
+    assert kids == ["  Attention", "  Embeddings"], kids
+    assert all_rows[-1].name == "TOTAL"
+
+
 def test_sort_column_ram_orders_root_rows():
     """--sort-column ram orders the root rows by their RAM cell, largest
     first: the host-placed KV row (0.40 GiB) above TENSORS's 0.25 GiB."""
@@ -2808,6 +2820,9 @@ def test_sort_column_flag_reorders_the_cli_frame():
 
     assert root_order([log, shard]) == ["TENSORS", "KV CACHE"]
     assert root_order(["--sort-column", "vram", log, shard]) == ["KV CACHE", "TENSORS"]
+    # `name` reaches the printed frame too: alphabetical, KV CACHE (K) above
+    # TENSORS (T), where the default Total order prints TENSORS first.
+    assert root_order(["--sort-column", "name", log, shard]) == ["KV CACHE", "TENSORS"]
 
 
 if __name__ == "__main__":

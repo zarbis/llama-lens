@@ -22,14 +22,16 @@ to a 4 KiB page.
 
 Usage:
     python3 memory_budget.py [--no-color] [--no-header] [--no-footer] [--no-source]
-                             [--sort-column total|vram|ram|disk] <log> [<shard> ...]
+                             [--sort-column total|vram|ram|disk|name] <log> [<shard> ...]
 
     <log> is required. Shards are optional: explicit args > located from the
     log's local paths (expanded to their split siblings). A bad flag, a missing
     file, or an unlocatable model exits non-zero. --sort-column orders the
     table's rows - the roots and the children under them - by its column,
     largest first; a dash cell sinks below every figure. The default (total)
-    ranks both, keeping the root order the table has always printed.
+    ranks both, keeping the root order the table has always printed. `name`
+    orders the rows alphabetically instead: two configs' frames then print in
+    the same order, so a diff lights up only the changed cells.
 """
 import argparse
 import json
@@ -1594,11 +1596,13 @@ def parse_args(argv: list) -> "argparse.Namespace":
                         help="suppress the footnote section (the How-to-read list)")
     parser.add_argument("--no-source", action="store_true",
                         help="suppress the Source column (each row's provenance)")
-    parser.add_argument("--sort-column", choices=("total", "vram", "ram", "disk"),
+    parser.add_argument("--sort-column",
+                        choices=("total", "vram", "ram", "disk", "name"),
                         default="total",
                         help="sort the table's rows - roots and their children - "
                              "by this column, largest first; a dash cell sinks "
-                             "below every figure (default: total)")
+                             "below every figure; `name` orders them alphabetically, "
+                             "stable across configs (default: total)")
     parser.add_argument("log", nargs="?",
                         help="path to the llama.cpp verbose log (required)")
     parser.add_argument("shards", nargs="*",
@@ -2238,10 +2242,11 @@ COLUMNS = (
     ("DISK GiB", 10),
 )
 GIB_COLS = (2, 3, 4, 5)
-# The --sort-column flag's name for each sortable column: the flag names a
-# column and this mapping is the one place its name becomes the index a step
-# reads through row.cell(idx). Every GIB column is sortable; the Tensors count
-# column never is, so it is not in this map either.
+# The --sort-column flag's name for each sortable figure column: the flag
+# names a column and this mapping is the one place its name becomes the index
+# a step reads through row.cell(idx). Every GIB column is sortable; the Tensors
+# count column never is, so it is not in this map either. `name` is not a
+# figure column - it bypasses this map and ranks by the row's name string.
 SORT_COLS = {"total": 2, "vram": 3, "ram": 4, "disk": 5}
 
 
@@ -2878,10 +2883,10 @@ def _runtime_block(facts):
 
 
 def _sort_blocks(blocks: list, sort_column: str) -> None:
-    """Order the blocks' rows by `sort_column`, largest first, in place: the
-    root rows and the children under them, each parent staying first.
+    """Order the blocks' rows by `sort_column`, in place: the root rows and
+    the children under them, each parent staying first.
 
-    The key is a row's printed cell in that column. The root rows carry the
+    A figure column ranks the rows largest first. The root rows carry the
     block's exact total bytes as their tie-break - which is why the `total`
     column prints the order the root rows have always printed, bit for bit -
     while a child carries no exact figure of its own, so rows that round
@@ -2889,7 +2894,18 @@ def _sort_blocks(blocks: list, sort_column: str) -> None:
     monotonic, so a cell never inverts two distinct totals. A dash cell keys
     below every figure and sinks to the bottom - of the root rows, and of the
     children under each parent: it claims no quantity to rank.
+
+    `name` orders the rows alphabetically instead: the order depends on names
+    alone, never on figures, so two configs' frames print the same row order
+    and a diff lights up only the changed cells - figures change in place
+    instead of moving blocks.
     """
+    if sort_column == "name":
+        for _g, rows in blocks:
+            head, rest = rows[0], sorted(rows[1:], key=lambda r: r.name)
+            rows[:] = [head] + rest
+        blocks.sort(key=lambda b: b[1][0].name)
+        return
     idx = SORT_COLS[sort_column]
 
     def rank(cell):
@@ -2909,7 +2925,8 @@ def build_rows(facts: Facts, sort_column: str = "total"):
     TOTAL row) and the root rows (one per block). `sort_column` orders the
     table's rows - the roots and the children under them - by its column,
     largest first; the default keeps the root order the table has always
-    printed. A test reads a Row's fields directly - name,
+    printed, and `name` orders them alphabetically. A test reads a Row's
+    fields directly - name,
     count, total, vram, ram, disk, source, max_cols - without parsing the
     rendered text; build_table is the render step, and it is unchanged.
     """
@@ -2942,7 +2959,7 @@ def build_table(facts: Facts, no_color: bool = False, no_footer: bool = False,
     rows, the fit and scratch figures, and the chosen pass + whole log.
     `sort_column` orders the table's rows - roots and their children - by its
     column, largest first; the default keeps the root order the table has
-    always printed. The printed table
+    always printed, and `name` orders them alphabetically. The printed table
     - header line, rows, TOTAL, and (unless no_footer) the footnote - is
     returned as a string; this function prints nothing, so a test can feed a
     facts dict and check the rows without a log, a GGUF, or a full render.
