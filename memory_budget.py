@@ -21,7 +21,7 @@ records' sum - above the raw `size =` figure, because the file pads every tensor
 to a 4 KiB page.
 
 Usage:
-    python3 memory_budget.py [--no-color] [--no-header] [--no-footer]
+    python3 memory_budget.py [--no-color] [--no-header] [--no-footer] [--no-source]
                              [--sort-column total|vram|ram|disk] <log> [<shard> ...]
 
     <log> is required. Shards are optional: explicit args > located from the
@@ -1590,6 +1590,8 @@ def parse_args(argv: list) -> "argparse.Namespace":
                         help="suppress the header block (model, log, and the GGUF blocks)")
     parser.add_argument("--no-footer", action="store_true",
                         help="suppress the footnote section (the How-to-read list)")
+    parser.add_argument("--no-source", action="store_true",
+                        help="suppress the Source column (each row's provenance)")
     parser.add_argument("--sort-column", choices=("total", "vram", "ram", "disk"),
                         default="total",
                         help="sort the root rows by this column, largest first; "
@@ -2300,19 +2302,25 @@ def _table_format(col_w: int) -> str:
     return " ".join(parts)
 
 
-def _source_cell(line: str, source: str) -> str:
+def _source_cell(line: str, source: str, no_source: bool = False) -> str:
     """The Source column, appended to a line already set to its columns: two
     spaces, then what that line's figures came from - the header's own label,
     or the rule's dashes. A row whose Source cell is empty keeps the two spaces
-    and prints nothing after them, so the columns end where the numbers do."""
+    and prints nothing after them, so the columns end where the numbers do.
+    Under --no-source the column is suppressed entirely: the line ends where the
+    numbers do, with no appended two spaces."""
+    if no_source:
+        return line
     return line + "  " + source
 
 
-def _rule(col_w: int) -> str:
+def _rule(col_w: int, no_source: bool = False) -> str:
     """The rule under the header and the one over the TOTAL row: the same
-    columns the data rows print, dashed, and the Source column dashed too."""
+    columns the data rows print, dashed, and the Source column dashed too
+    (unless --no-source suppresses it)."""
     return _source_cell(_table_format(col_w).format(
-        *["-" * _width(idx, col_w) for idx in range(len(COLUMNS))]), "-" * 10)
+        *["-" * _width(idx, col_w) for idx in range(len(COLUMNS))]),
+        "-" * 10, no_source)
 
 
 def _mark_cols(rows) -> tuple:
@@ -2333,7 +2341,8 @@ def _col_sum(rows, idx: int) -> float | None:
     return sum(vals) if vals else None
 
 
-def _print_row(row: Row, col_w: int, col_colors: dict | None) -> str:
+def _print_row(row: Row, col_w: int, col_colors: dict | None,
+               no_source: bool = False) -> str:
     """Print one row: apply the `<=` mark, format the columns, and wrap the
     GiB cells in their color. The mark is applied here and not baked into the
     cell text, so a test can read the number and the mark apart, and so a
@@ -2348,7 +2357,7 @@ def _print_row(row: Row, col_w: int, col_colors: dict | None) -> str:
         value = row.cell(idx)
         marked = idx != 0 and idx in row.max_cols and value != "-"
         parts.append(_print_cell(idx, value, marked, _width(idx, col_w), col_colors))
-    return _source_cell(" ".join(parts), row.source)
+    return _source_cell(" ".join(parts), row.source, no_source)
 
 
 def _print_cell(idx, value, marked, width, col_colors):
@@ -2916,7 +2925,7 @@ def build_rows(facts: Facts, sort_column: str = "total"):
 
 
 def build_table(facts: Facts, no_color: bool = False, no_footer: bool = False,
-                sort_column: str = "total") -> str:
+                sort_column: str = "total", no_source: bool = False) -> str:
     """Render the budget table from the gathered facts, and return its text.
 
     The facts are the parsed + computed figures the table reads: the TENSORS
@@ -2935,12 +2944,12 @@ def build_table(facts: Facts, no_color: bool = False, no_footer: bool = False,
 
     out = []
     out.append(_source_cell(_table_format(col_w).format(
-        *[label for label, _w in COLUMNS]), "Source"))
-    out.append(_rule(col_w))
+        *[label for label, _w in COLUMNS]), "Source", no_source))
+    out.append(_rule(col_w, no_source))
     # Every row but the TOTAL one prints coloured, in the order it was built;
     # build_rows puts the TOTAL row last, which is how it is reached here.
     for r in all_rows[:-1]:
-        out.append(_print_row(r, col_w, col_colors))
+        out.append(_print_row(r, col_w, col_colors, no_source))
 
     # Total counts every root row once. Its placement columns add up only the
     # rows that name a buffer, so they can fall short of the Total column: the
@@ -2949,8 +2958,8 @@ def build_table(facts: Facts, no_color: bool = False, no_footer: bool = False,
     # log, so the frame prints both figures and states no gap. It prints
     # uncoloured: a fraction of its own column would colour a row that IS that
     # column's total.
-    out.append(_rule(col_w))
-    out.append(_print_row(all_rows[-1], col_w, None))
+    out.append(_rule(col_w, no_source))
+    out.append(_print_row(all_rows[-1], col_w, None, no_source))
 
     # The footnote is a list of what THIS frame shows: one item per mark a reader
     # can misread and per figure no record states, in the order the reader meets
@@ -3024,7 +3033,8 @@ def main() -> int:
     # returns the printed text; main() prints it. The accounting rules (the
     # root rows, the fold, the `<=` mark, the TOTAL, the footnote) all live
     # behind that seam, so a test can feed a facts dict and check the rows.
-    print(build_table(facts, args.no_color, args.no_footer, args.sort_column))
+    print(build_table(facts, args.no_color, args.no_footer, args.sort_column,
+                      args.no_source))
 
     return 0
 

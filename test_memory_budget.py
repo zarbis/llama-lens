@@ -639,6 +639,25 @@ def test_column_width_fits_longest_name():
     assert checked > 0, "no data rows found"
 
 
+def test_no_source_suppresses_the_source_column():
+    """--no-source drops the Source column entirely: the header loses its
+    Source label and every line ends at the numeric grid, where the default
+    appends two spaces plus each row's provenance past it."""
+    facts = base_facts()
+    facts["cc"] = 12.0
+    facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)
+    kw = dict(no_color=True, no_footer=True)
+    plain = mb.build_table(facts, **kw)
+    nosrc = mb.build_table(facts, no_source=True, **kw)
+    header = lambda text: next(l for l in text.splitlines()
+                               if l.startswith("Category"))
+    assert "Source" in header(plain), plain
+    assert "Source" not in header(nosrc), nosrc
+    grid_w = len(header(nosrc))
+    assert all(len(l) == grid_w for l in nosrc.splitlines()), nosrc
+    assert any(len(l) > grid_w for l in plain.splitlines()), plain
+
+
 def test_placement_only_where_the_log_names_a_tensor():
     """A tensor lands in a placement column only from a record naming it.
 
