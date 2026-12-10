@@ -1881,9 +1881,7 @@ def test_plain_fit_block_is_parsed():
         "common_memory_breakdown_print: |   - Host               |                    540 =   265 +       0 +     275                |",
         MODEL_LOADED,
     ]
-    with open(log, "w") as f:
-        for i, l in enumerate(lines):
-            f.write("0.00.%03d.%03d I %s\n" % (i, i, l))
+    make_plain_log(log, lines)
     L = mb.scan_log(log)
     assert L["log_facts"]["model_loaded"]
     fit = L["log_facts"]["fit"]
@@ -1923,9 +1921,7 @@ def test_plain_fit_block_old_format_is_parsed():
         "  - Host             :  1759 =  1084 +   300 +   375",
         MODEL_LOADED,
     ]
-    with open(log, "w") as f:
-        for i, l in enumerate(lines):
-            f.write("0.00.%03d.%03d I %s\n" % (i, i, l))
+    make_plain_log(log, lines)
     L = mb.scan_log(log)
     assert L["log_facts"]["model_loaded"]
     fit = L["log_facts"]["fit"]
@@ -1965,9 +1961,7 @@ def test_a_padded_fit_block_is_parsed():
         "|                  15625 = 15535 +       0 +      90                |",
         MODEL_LOADED,
     ]
-    with open(log, "w") as f:
-        for i, l in enumerate(lines):
-            f.write("0.00.%03d.%03d I %s\n" % (i, i, l))
+    make_plain_log(log, lines)
     fit = mb.scan_log(log)["log_facts"]["fit"]
     assert fit is not None, "the padded block parsed as no record"
     assert fit["unparsed_rows"] == 0, fit
@@ -2007,9 +2001,7 @@ def test_an_unread_fit_row_prints_a_dash_naming_it():
         "|                  15625 = 15535 +       0 +      90                |",
         MODEL_LOADED,
     ]
-    with open(log, "w") as f:
-        for i, l in enumerate(lines):
-            f.write("0.00.%03d.%03d I %s\n" % (i, i, l))
+    make_plain_log(log, lines)
     fit = (mb.scan_log(log)["log_facts"]["fit"] or {})
     assert fit.get("unparsed_rows") == 1, fit
     assert len(fit.get("rows", [])) == 1, fit
@@ -2048,9 +2040,7 @@ def test_a_plain_fit_block_hosts_its_compute_in_the_ram_cell():
         "|                  15625 = 15535 +       0 +      90                |",
         MODEL_LOADED,
     ]
-    with open(log, "w") as f:
-        for i, l in enumerate(lines):
-            f.write("0.00.%03d.%03d I %s\n" % (i, i, l))
+    make_plain_log(log, lines)
     all_rows, _roots = rows_for(log, [shard])
     fit = row_named(all_rows, "Compute Buffer")
     assert fit.source == "log fit", fit
@@ -2484,22 +2474,21 @@ def test_every_rows_total_equals_vram_plus_ram_plus_disk():
                (row.name, total, vram, ram, disk, row)
 
 
-def test_lora_block_prints_its_own_total():
-    """A log that loads a LoRA adapter prints a lora block with its own total.
-
-    The LoRA is neither a model nor a projector: its tensors never join a
-    model's categories, so it gets its own header block and its own total,
-    keyed to the `loading lora adapter from` record.
+def _lora_frame(name):
+    """The model + LoRA fixture the four LoRA tests share: a 0.50 GiB model
+    and a 304 MiB adapter, both named by the log's own records, so the caller
+    passes no shards - the adapter is located from the log. Returns the log
+    path; each test runs it through run_budget or rows_for as it needs.
     """
-    model = make_gguf(tmp("lora_model.gguf"),
+    model = make_gguf(tmp("lora_%s_model.gguf" % name),
                       [("blk.0.ffn_down.weight", (512, 1048576), I8, 0)])  # 0.50 GiB
-    lora = make_gguf(tmp("lora_adp.gguf"),
+    lora = make_gguf(tmp("lora_%s_adp.gguf" % name),
                      [("blk.0.attn_q.lora_a", (256, 1048576), I8, 0),
                       ("blk.0.attn_q.lora_b", (256, 1048576), I8, 0),
                       ("blk.0.attn_v.lora_a", (256, 1048576), I8, 0),
                       ("blk.0.attn_v.lora_b", (256, 1048576), I8, 0)])
     lora = _pad_gguf(lora, 304 * 1024 * 1024)  # 304.00 MiB, the adapter's size
-    log = make_log_lines(tmp("lora.log"), [
+    return make_log_lines(tmp("lora_%s.log" % name), [
         "srv    load_model: local path '%s'" % model,
         "llama_model_loader: loaded meta data with 5 key-value pairs and 1 tensors from %s" % model,
         'print_info: file size   = 0.50 GiB (8.00 BPW)',
@@ -2514,6 +2503,16 @@ def test_lora_block_prints_its_own_total():
         "llama_adapter_lora_init_impl: loaded 4 tensors from lora file",
         MODEL_LOADED,
     ])
+
+
+def test_lora_block_prints_its_own_total():
+    """A log that loads a LoRA adapter prints a lora block with its own total.
+
+    The LoRA is neither a model nor a projector: its tensors never join a
+    model's categories, so it gets its own header block and its own total,
+    keyed to the `loading lora adapter from` record.
+    """
+    log = _lora_frame("block")
     out = run_budget(log, [])
     lines = out.splitlines()
     # the lora block names itself on its own line
@@ -2532,29 +2531,7 @@ def test_lora_row_not_folded_into_tensors():
     the model's bytes only, and the LoRA prints as a separate root row
     with its own total.
     """
-    model = make_gguf(tmp("lora2_model.gguf"),
-                      [("blk.0.ffn_down.weight", (512, 1048576), I8, 0)])  # 0.50 GiB
-    lora = make_gguf(tmp("lora2_adp.gguf"),
-                     [("blk.0.attn_q.lora_a", (256, 1048576), I8, 0),
-                      ("blk.0.attn_q.lora_b", (256, 1048576), I8, 0),
-                      ("blk.0.attn_v.lora_a", (256, 1048576), I8, 0),
-                      ("blk.0.attn_v.lora_b", (256, 1048576), I8, 0)])
-    lora = _pad_gguf(lora, 304 * 1024 * 1024)  # 304.00 MiB, the adapter's size
-    log = make_log_lines(tmp("lora2.log"), [
-        "srv    load_model: local path '%s'" % model,
-        "llama_model_loader: loaded meta data with 5 key-value pairs and 1 tensors from %s" % model,
-        'print_info: file size   = 0.50 GiB (8.00 BPW)',
-        'print_info: file type   = I8',
-        LOAD_PASS_MMAP,
-        "llama_adapter_lora_init: loading lora adapter from '%s'" % lora,
-        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_q.lora_a' -> 'CUDA0'",
-        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_q.lora_b' -> 'CUDA0'",
-        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_v.lora_a' -> 'CUDA0'",
-        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_v.lora_b' -> 'CUDA0'",
-        "llama_adapter_lora_init_impl:      CUDA0 LoRA buffer size =   304.00 MiB",
-        "llama_adapter_lora_init_impl: loaded 4 tensors from lora file",
-        MODEL_LOADED,
-    ])
+    log = _lora_frame("fold")
     all_rows, _roots = rows_for(log, [])
     # the model's TENSORS row holds the model's bytes only
     tens = row_named(all_rows, "TENSORS")
@@ -2574,29 +2551,7 @@ def test_lora_placement_from_records():
     the per-tensor `lora for` records confirm the device. A CPU variant
     would print `CPU LoRA buffer size` and land in the DISK column.
     """
-    model = make_gguf(tmp("lora3_model.gguf"),
-                      [("blk.0.ffn_down.weight", (512, 1048576), I8, 0)])  # 0.50 GiB
-    lora = make_gguf(tmp("lora3_adp.gguf"),
-                     [("blk.0.attn_q.lora_a", (256, 1048576), I8, 0),
-                      ("blk.0.attn_q.lora_b", (256, 1048576), I8, 0),
-                      ("blk.0.attn_v.lora_a", (256, 1048576), I8, 0),
-                      ("blk.0.attn_v.lora_b", (256, 1048576), I8, 0)])
-    lora = _pad_gguf(lora, 304 * 1024 * 1024)  # 304.00 MiB, the adapter's size
-    log = make_log_lines(tmp("lora3.log"), [
-        "srv    load_model: local path '%s'" % model,
-        "llama_model_loader: loaded meta data with 5 key-value pairs and 1 tensors from %s" % model,
-        'print_info: file size   = 0.50 GiB (8.00 BPW)',
-        'print_info: file type   = I8',
-        LOAD_PASS_MMAP,
-        "llama_adapter_lora_init: loading lora adapter from '%s'" % lora,
-        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_q.lora_a' -> 'CUDA0'",
-        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_q.lora_b' -> 'CUDA0'",
-        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_v.lora_a' -> 'CUDA0'",
-        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_v.lora_b' -> 'CUDA0'",
-        "llama_adapter_lora_init_impl:      CUDA0 LoRA buffer size =   304.00 MiB",
-        "llama_adapter_lora_init_impl: loaded 4 tensors from lora file",
-        MODEL_LOADED,
-    ])
+    log = _lora_frame("place")
     all_rows, _roots = rows_for(log, [])
     lora = row_named(all_rows, "LoRA ADAPTER")
     # the LoRA's VRAM cell holds the buffer-size figure
@@ -2611,29 +2566,7 @@ def test_lora_no_max_mark_no_footnote():
     Its figure is a record's figure, not a static maximum, so no `<=`
     mark appears on its cells and no footnote item explains it.
     """
-    model = make_gguf(tmp("lora4_model.gguf"),
-                      [("blk.0.ffn_down.weight", (512, 1048576), I8, 0)])  # 0.50 GiB
-    lora = make_gguf(tmp("lora4_adp.gguf"),
-                     [("blk.0.attn_q.lora_a", (256, 1048576), I8, 0),
-                      ("blk.0.attn_q.lora_b", (256, 1048576), I8, 0),
-                      ("blk.0.attn_v.lora_a", (256, 1048576), I8, 0),
-                      ("blk.0.attn_v.lora_b", (256, 1048576), I8, 0)])
-    lora = _pad_gguf(lora, 304 * 1024 * 1024)  # 304.00 MiB, the adapter's size
-    log = make_log_lines(tmp("lora4.log"), [
-        "srv    load_model: local path '%s'" % model,
-        "llama_model_loader: loaded meta data with 5 key-value pairs and 1 tensors from %s" % model,
-        'print_info: file size   = 0.50 GiB (8.00 BPW)',
-        'print_info: file type   = I8',
-        LOAD_PASS_MMAP,
-        "llama_adapter_lora_init: loading lora adapter from '%s'" % lora,
-        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_q.lora_a' -> 'CUDA0'",
-        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_q.lora_b' -> 'CUDA0'",
-        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_v.lora_a' -> 'CUDA0'",
-        "llama_adapter_lora_init_impl: lora for 'blk.0.attn_v.lora_b' -> 'CUDA0'",
-        "llama_adapter_lora_init_impl:      CUDA0 LoRA buffer size =   304.00 MiB",
-        "llama_adapter_lora_init_impl: loaded 4 tensors from lora file",
-        MODEL_LOADED,
-    ])
+    log = _lora_frame("mark")
     all_rows, _roots = rows_for(log, [])
     lora = row_named(all_rows, "LoRA ADAPTER")
     # no `<=` mark on the LoRA's cells: the mark lives in max_cols, not the cell
