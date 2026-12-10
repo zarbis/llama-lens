@@ -2668,6 +2668,179 @@ def test_no_lora_prints_no_lora_row():
     assert "LoRA ADAPTER" not in rows, list(rows)
 
 
+def _root_names(all_rows):
+    """The root rows' printed names, in print order. A root row is a name the
+    table CAPITALIZED, so an indented child is left out, and TOTAL is reached
+    apart from the root rows, so it is left out too."""
+    return [r.name for r in all_rows
+            if not r.name.startswith("  ") and r.name != "TOTAL"]
+
+
+def _sort_facts(kv_place, kv_mib=409.6):
+    """A facts dict with two root rows whose figures order differently per
+    column: TENSORS is the bigger Total (0.75 GiB) but splits its placement
+    0.25 GiB VRAM / 0.25 GiB RAM, while the KV row (0.40 GiB) states one
+    place only - so a VRAM or RAM sort flips the two rows. Its TENSORS
+    children - Embeddings 0.50 GiB with no placement, Attention 0.25 GiB on
+    VRAM - print in Total order, an order a VRAM sort would have reordered.
+    """
+    f = base_facts()
+    f["categories"] = {
+        "Embeddings": {"count": 1, "total_bytes": 536870912,   # 0.50 GiB
+                       "device_bytes": 0, "host_bytes": 268435456,
+                       "disk_bytes": 0},
+        "Attention":  {"count": 1, "total_bytes": 268435456,   # 0.25 GiB
+                       "device_bytes": 268435456, "host_bytes": 0,
+                       "disk_bytes": 0},
+    }
+    f["tensors"] = {"total": 805306368, "dev": 268435456,    # 0.25 GiB VRAM
+                    "host": 268435456, "disk": 0, "count": 2}  # 0.25 GiB RAM
+    f["kv_mib"] = kv_mib            # 409.6 MiB = 0.40 GiB
+    f["kv_place"] = kv_place
+    return f
+
+
+def test_sort_column_vram_orders_root_rows():
+    """--sort-column vram orders the root rows by their VRAM cell, largest
+    first, and leaves each block's children in the order they were built."""
+    all_rows, _roots = mb.build_rows(_sort_facts("device"), "vram")
+    assert _root_names(all_rows) == ["KV CACHE", "TENSORS"]
+    kids = [r.name for r in all_rows if r.name.startswith("  ")]
+    # Embeddings states no VRAM, so a VRAM sort of the children would print
+    # Attention above it; the built Total order stands.
+    assert kids == ["  Embeddings", "  Attention"], kids
+
+
+def test_sort_column_ram_orders_root_rows():
+    """--sort-column ram orders the root rows by their RAM cell, largest
+    first: the host-placed KV row (0.40 GiB) above TENSORS's 0.25 GiB."""
+    all_rows, _roots = mb.build_rows(_sort_facts("host"), "ram")
+    assert _root_names(all_rows) == ["KV CACHE", "TENSORS"]
+
+
+def test_sort_column_disk_sinks_dash_rows():
+    """A dash cell sinks below every figure: the KV row states no placement,
+    so a disk sort prints TENSORS's 0.25 GiB first and the KV row last -
+    though the default order, by Total, prints the KV row (1.00 GiB) first.
+    TOTAL stays the last row of the frame."""
+    f = base_facts()
+    f["categories"] = {"Embeddings": {"count": 1, "total_bytes": 536870912,
+                                      "device_bytes": 0, "host_bytes": 0,
+                                      "disk_bytes": 268435456}}
+    f["tensors"] = {"total": 536870912, "dev": 0, "host": 0,
+                    "disk": 268435456, "count": 1}
+    f["kv_mib"] = 1024.0        # 1.00 GiB
+    f["kv_place"] = None        # every placement cell a dash
+    default, _ = mb.build_rows(f)
+    assert _root_names(default) == ["KV CACHE", "TENSORS"]
+    disk, _ = mb.build_rows(f, "disk")
+    assert _root_names(disk) == ["TENSORS", "KV CACHE"]
+    assert row_named(disk, "KV CACHE").disk == "-"
+    assert disk[-1].name == "TOTAL"
+
+
+def test_default_sort_is_the_total_order():
+    """Without the flag the frame prints in the order it has always printed:
+    the root rows by Total, largest first - and `--sort-column total` is that
+    same order, so the default frame is unchanged."""
+    f = _sort_facts("device")
+    default, _ = mb.build_rows(f)
+    explicit, _ = mb.build_rows(f, "total")
+    assert [r.name for r in default] == [r.name for r in explicit]
+    assert [r.name for r in default] == ["TENSORS", "  Embeddings",
+                                         "  Attention", "KV CACHE", "TOTAL"]
+
+
+def test_sort_column_total_tie_break_keeps_the_exact_order():
+    """Two root rows whose totals round to the same cell but differ exactly
+    print in exact-total order. Both Total cells print "0.50", but the KV
+    row's exact figure (0.500390625 GiB) is above TENSORS's (0.50 GiB), so
+    the tie-break - the exact total - puts the KV row first. This is the case
+    where the default frame must still match the order it has always printed:
+    without the exact tie-break the two alike cells would fall back to build
+    order and could invert."""
+    f = base_facts()
+    f["categories"] = {"Embeddings": {"count": 1, "total_bytes": 536870912,
+                                      "device_bytes": 0, "host_bytes": 0,
+                                      "disk_bytes": 0}}
+    f["tensors"] = {"total": 536870912, "dev": 0, "host": 0, "disk": 0,
+                    "count": 1}          # 0.50 GiB exactly
+    f["kv_mib"] = 512.4                  # 0.500390625 GiB, rounds to "0.50"
+    f["kv_place"] = None
+    all_rows, _roots = mb.build_rows(f)
+    assert row_named(all_rows, "KV CACHE").total == "0.50"
+    assert row_named(all_rows, "TENSORS").total == "0.50"
+    assert _root_names(all_rows) == ["KV CACHE", "TENSORS"]
+
+
+def test_sort_column_footnote_follows_the_rows():
+    """The footnote lists its items in the order the reader meets them, so a
+    sorted frame lists them in the sorted order: once RUNTIME (0.49 GiB VRAM)
+    sorts above TENSORS (0.10 GiB VRAM), RUNTIME's derived rows are listed
+    before TENSORS's load_mode derivation."""
+    f = base_facts()
+    f["categories"] = {"Embeddings": {"count": 1, "total_bytes": 1073741824,
+                                      "device_bytes": 107374182,
+                                      "host_bytes": 966367642,
+                                      "disk_bytes": 0, "by_derived": 1}}
+    f["tensors"] = {"total": 1073741824, "dev": 107374182,
+                    "host": 966367642, "disk": 0, "count": 1}
+    f["ssm_bytes"] = 268435456
+    f["cublas_bytes"] = 256000000
+    f["cc"] = 9.0          # the cuBLAS row raises its item only with a stated cc
+
+    def items(sort_column):
+        out = mb.build_table(f, no_color=True, sort_column=sort_column)
+        return [ln[3:].split(":")[0] for ln in out.splitlines()
+                if ln.startswith(" - ")]
+
+    assert items("total") == ["<= in a cell", "load_mode derivation",
+                              "SSM Scratch (llama.cpp code)",
+                              "cuBLAS Workspaces (llama.cpp code)"]
+    assert items("vram") == ["<= in a cell", "SSM Scratch (llama.cpp code)",
+                             "cuBLAS Workspaces (llama.cpp code)",
+                             "load_mode derivation"]
+
+
+def test_invalid_sort_column_exits_nonzero():
+    """A value outside the four columns exits non-zero naming the choices."""
+    shard = make_gguf(tmp("badsort.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = make_log_lines(tmp("badsort.log"), [LOAD_PASS_MMAP, MODEL_LOADED])
+    _out, err, code = run_cli("--sort-column", "bogus", log, shard)
+    assert code != 0
+    assert "invalid choice" in err and "total" in err, err
+
+
+def test_sort_column_flag_reorders_the_cli_frame():
+    """--sort-column reaches the printed table: the KV row - device-placed by
+    its per-layer `dev = ` record, 0.39 GiB VRAM under a 0.39 GiB Total -
+    prints above TENSORS (0.25 GiB VRAM under a 0.50 GiB Total) once VRAM
+    sorts, where the default Total order prints TENSORS first."""
+    shard = make_gguf(tmp("sortcli.gguf"), [
+        ("token_embd.weight", (8192, 32768), I8, 0),      # input layer: unplaced
+        ("blk.0.ffn_down.weight", (8192, 32768), I8, 0),  # layer 0: CUDA0
+    ])
+    log = make_log_lines(tmp("sortcli.log"), [
+        LOAD_PASS_MMAP,
+        "load_tensors: layer 0 assigned to device CUDA0",
+        'llama_kv_cache: size = 400.00 MiB ( 100 cells,  1 layers,  1/1 seqs),'
+        ' K (q8_0): 200.00 MiB, V (q8_0): 200.00 MiB',
+        'llama_kv_cache: layer 0: dev = CUDA0',
+        'llama_kv_cache:      CUDA0 KV buffer size =  386.40 MiB',
+        MODEL_LOADED,
+    ])
+
+    def root_order(args):
+        out, _err, code = run_cli(*args)
+        assert code == 0, out
+        rows = table_cells(out)
+        return [n for n in rows if rows[n]["is_root"] and n != "TOTAL"]
+
+    assert root_order([log, shard]) == ["TENSORS", "KV CACHE"]
+    assert root_order(["--sort-column", "vram", log, shard]) == ["KV CACHE", "TENSORS"]
+
+
 if __name__ == "__main__":
     names = [n for n in list(globals())
              if n.startswith("test_") and callable(globals()[n])]

@@ -21,11 +21,14 @@ records' sum - above the raw `size =` figure, because the file pads every tensor
 to a 4 KiB page.
 
 Usage:
-    python3 memory_budget.py [--no-color] [--no-header] [--no-footer] <log> [<shard> ...]
+    python3 memory_budget.py [--no-color] [--no-header] [--no-footer]
+                             [--sort-column total|vram|ram|disk] <log> [<shard> ...]
 
     <log> is required. Shards are optional: explicit args > located from the
     log's local paths (expanded to their split siblings). A bad flag, a missing
-    file, or an unlocatable model exits non-zero.
+    file, or an unlocatable model exits non-zero. --sort-column orders the root
+    rows by its column, largest first; a dash cell sinks below every figure,
+    and the default (total) prints the order the table has always printed.
 """
 import argparse
 import json
@@ -1576,7 +1579,8 @@ def die(msg: str) -> int:
 
 
 def parse_args(argv: list) -> "argparse.Namespace":
-    """CLI: --no-color, --no-header, --no-footer, then the positionals (log, shards)."""
+    """CLI: --no-color, --no-header, --no-footer, --sort-column, then the
+    positionals (log, shards)."""
     parser = argparse.ArgumentParser(
         description="Read a llama.cpp verbose log and the model's GGUF "
                     "shards; print a per-category memory budget table.")
@@ -1586,6 +1590,10 @@ def parse_args(argv: list) -> "argparse.Namespace":
                         help="suppress the header block (model, log, and the GGUF blocks)")
     parser.add_argument("--no-footer", action="store_true",
                         help="suppress the footnote section (the How-to-read list)")
+    parser.add_argument("--sort-column", choices=("total", "vram", "ram", "disk"),
+                        default="total",
+                        help="sort the root rows by this column, largest first; "
+                             "a dash cell sinks below every figure (default: total)")
     parser.add_argument("log", nargs="?",
                         help="path to the llama.cpp verbose log (required)")
     parser.add_argument("shards", nargs="*",
@@ -2225,6 +2233,11 @@ COLUMNS = (
     ("DISK GiB", 10),
 )
 GIB_COLS = (2, 3, 4, 5)
+# The --sort-column flag's name for each sortable column: the flag names a
+# column and this mapping is the one place its name becomes the index a step
+# reads through row.cell(idx). Every GIB column is sortable; the Tensors count
+# column never is, so it is not in this map either.
+SORT_COLS = {"total": 2, "vram": 3, "ram": 4, "disk": 5}
 
 
 @dataclass(frozen=True)
@@ -2852,14 +2865,35 @@ def _runtime_block(facts):
     return _gib(comp_bytes + ssm_bytes + cublas_bytes), [parent] + subs
 
 
-def build_rows(facts: Facts):
+def _sort_blocks(blocks: list, sort_column: str) -> None:
+    """Order the blocks' root rows by `sort_column`, largest first, in place.
+
+    The key is the root row's printed cell in that column, with the block's
+    exact total bytes as the tie-break. Rounding a cell to two decimals is
+    monotonic, so a cell never inverts two distinct totals, and cells that
+    round alike fall back to the exact figure - which is why the `total`
+    column prints the order the table has always printed, bit for bit. A dash
+    cell keys below every figure and sinks to the bottom of the root rows:
+    it claims no quantity to rank.
+    """
+    idx = SORT_COLS[sort_column]
+
+    def key(b):
+        cell = b[1][0].cell(idx)
+        return (float(cell) if cell != "-" else float("-inf"), b[0])
+
+    blocks.sort(key=key, reverse=True)
+
+
+def build_rows(facts: Facts, sort_column: str = "total"):
     """Build the table's rows as Row objects, without rendering to text.
 
     Returns (all_rows, root_rows): every row of the table (including the
-    TOTAL row) and the root rows (one per block). A test reads a Row's
-    fields directly - name, count, total, vram, ram, disk, source,
-    max_cols - without parsing the rendered text; build_table is the
-    render step, and it is unchanged.
+    TOTAL row) and the root rows (one per block). `sort_column` orders the
+    root rows by its column, largest first; the default prints the order the
+    table has always printed. A test reads a Row's fields directly - name,
+    count, total, vram, ram, disk, source, max_cols - without parsing the
+    rendered text; build_table is the render step, and it is unchanged.
     """
     blocks = []
     for block in (_tensors_block, _moe_block, _projector_block, _draft_block,
@@ -2867,7 +2901,7 @@ def build_rows(facts: Facts):
         b = block(facts)
         if b is not None:
             blocks.append(b)
-    blocks.sort(key=lambda b: b[0], reverse=True)
+    _sort_blocks(blocks, sort_column)
     root_rows = [rows[0] for _g, rows in blocks]
     # The TOTAL row is the root rows summed once each, and it is always the
     # last row of all_rows, which is how the render step reaches it.
@@ -2881,18 +2915,20 @@ def build_rows(facts: Facts):
     return all_rows, root_rows
 
 
-def build_table(facts: Facts, no_color: bool = False, no_footer: bool = False) -> str:
+def build_table(facts: Facts, no_color: bool = False, no_footer: bool = False,
+                sort_column: str = "total") -> str:
     """Render the budget table from the gathered facts, and return its text.
 
     The facts are the parsed + computed figures the table reads: the TENSORS
     categories and their sums, the KV / recurrent / MoE / projector / draft
-    rows, the fit and scratch figures, and the chosen pass + whole log. The
-    printed table - header line, rows, TOTAL, and (unless no_footer) the
-    footnote - is returned as a string; this function prints nothing, so a
-    test can feed a facts dict and check the rows without a log, a GGUF, or
-    a full render.
+    rows, the fit and scratch figures, and the chosen pass + whole log.
+    `sort_column` orders the root rows by its column, largest first; the
+    default prints the order the table has always printed. The printed table
+    - header line, rows, TOTAL, and (unless no_footer) the footnote - is
+    returned as a string; this function prints nothing, so a test can feed a
+    facts dict and check the rows without a log, a GGUF, or a full render.
     """
-    all_rows, root_rows = build_rows(facts)
+    all_rows, root_rows = build_rows(facts, sort_column)
     col_w = max(len(r.name) for r in all_rows)
 
     col_colors = _build_color_maps(all_rows, root_rows, no_color)
@@ -2988,7 +3024,7 @@ def main() -> int:
     # returns the printed text; main() prints it. The accounting rules (the
     # root rows, the fold, the `<=` mark, the TOTAL, the footnote) all live
     # behind that seam, so a test can feed a facts dict and check the rows.
-    print(build_table(facts, args.no_color, args.no_footer))
+    print(build_table(facts, args.no_color, args.no_footer, args.sort_column))
 
     return 0
 

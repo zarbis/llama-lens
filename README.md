@@ -52,6 +52,8 @@ Straight from the internet, no clone:
 - plain-text (including colored) and JSONL logs
 - the model file can be overridden as a second argument (useful when
   container/host paths differ)
+- `--sort-column total|vram|ram|disk` orders the root rows by that column,
+  largest first; a dash cell sinks below every figure (default: total)
 
 ## Testing and limitations
 

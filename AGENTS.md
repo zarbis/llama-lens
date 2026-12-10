@@ -102,7 +102,11 @@ sized for the worst case.
   their widths (the name column's width is the frame's own, so `None` there),
   `GIB_COLS` the four a step may sum, colour or mark. Steps reach a cell as
   `row.cell(idx)`; changing the table's shape is a change to those two names,
-  not to every step that touches a column.
+  not to every step that touches a column. `SORT_COLS` names each sortable
+  column the same way once: the `--sort-column` flag's name becomes an index
+  through it, and the sort key is the root row's printed cell with the block's
+  exact total as tie-break — so `total` prints the order the table has always
+  printed.
 
 **Derived labels and the footnote.**
 
@@ -268,9 +272,11 @@ sized for the worst case.
 ## Working loop
 
 - Render one log: `python3 memory_budget.py /path/to/verbose.log` — the log is
-  positional and **required**; shards, if any, follow it; flags `-h`/`--help`.
-  A bad flag, a flag without its value, a missing file, or an unlocatable model
-  exits non-zero naming what was missing.
+  positional and **required**; shards, if any, follow it; flags `-h`/`--help`,
+  `--sort-column total|vram|ram|disk` (orders the root rows by that column,
+  largest first; a dash cell sinks below every figure; the default prints the
+  order the table has always printed). A bad flag, a flag without its value, a
+  missing file, or an unlocatable model exits non-zero naming what was missing.
 - Tests: `python3 test_memory_budget.py` → one labelled line per test (`OK`,
   `SKIP (why)`, `FAIL`), then `OK  (N tests)` — `OK  (N tests, k skipped)` when
   the logs directory is missing, each skip naming the path it looked at (a
