@@ -252,13 +252,14 @@ def _parse_gguf_buffer(buf):
 
 
 # ---------------------------------------------------------------------------
-# Plain-file locator (`-m /path/model.gguf`)
+# Plain-file locator (positional shard args, log-spelled paths)
 # ---------------------------------------------------------------------------
 SPLIT_RE = re.compile(r"^(.*-)(\d+)-of-(\d+)(\.gguf)$")
 
 
 def locate_gguf_split(path: str) -> list | None:
-    """The GGUF file a `-m` names, plus the siblings of a split model.
+    """The GGUF files a named path points at, plus the siblings of a split
+    model — the path being a positional shard arg or one the log itself spells.
 
     A residency panel on a 6-file model that walked one file would report a
     third of the model, so the `name-0000K-of-0000N.gguf` siblings are collected
@@ -297,8 +298,8 @@ GIB = 1024 ** 3
 MAPPED_BUFT = "CPU_Mapped"  # llama.cpp's mmap'd buffer type name
 
 # 8-color red→green palette for the table's GiB columns: index 0 is dark
-# red (highest value), index 7 is green (lowest). The gradient interpolates
-# between the median and the extremes.
+# red (highest value), index 7 is green (lowest). `_color` interpolates
+# linearly across the eight by a cell's share of its column's total.
 PALETTE = [
     "\033[38;5;196m",  # dark red
     "\033[31m",         # red
@@ -447,10 +448,10 @@ def classify(name: str) -> str:
 
 
 # Row titles spell their level: a root row's name is CAPITALIZED, a child's is
-# Title Cased, and an acronym is never respelled at either level. `MoE` is the
-# only mixed-case acronym in this table - `MOE` would be a different word - so
-# the exemption is one name, and every other acronym (`SSM`, `PLE`, `MTP`, `KV`,
-# `HC`, `FFN`, `cuBLAS`) is already all caps.
+# Title Cased, and a mixed-case name is never respelled at either level -
+# `MOE` would be a different word, and `CUBLAS` is not cuBLAS. The exemption
+# list is the table's own mixed-case names; every other acronym (`SSM`, `PLE`,
+# `MTP`, `KV`, `HC`, `FFN`) is already all caps, so upper-casing leaves it be.
 MIXED_ACRONYMS = ("MoE", "ShortConv", "cuBLAS", "LoRA")
 
 
@@ -458,10 +459,11 @@ def as_root(name: str) -> str:
     """Re-spell a child's title as a root row's, for the fold that promotes one.
 
     Called only on the runtime children (`Compute Buffer`, `SSM Scratch`,
-    `cuBLAS Workspaces`), whose acronyms are all caps, so upper-casing loses
-    nothing; a parenthetical is left alone either way, because it quotes a
-    record's own identifier (`q8_0`, `CUDA0`) rather than naming a category.
-    `LoRA` is the adapter's own name, and it keeps its caps at both levels.
+    `cuBLAS Workspaces`): `MIXED_ACRONYMS` keeps a child's own mixed-case
+    spelling - cuBLAS - while the rest upper-cases, so no name a record
+    states is respelled; a parenthetical is left alone either way, because it
+    quotes a record's own identifier (`q8_0`, `CUDA0`) rather than naming a
+    category.
     """
     head, sep, quoted = name.strip().partition("(")
     title = " ".join(w.upper() if w not in MIXED_ACRONYMS else w
@@ -744,8 +746,9 @@ def iter_records(path: str):
     line is a JSON dict; a plain-text line is the `msg` content directly.
     The fit breakdown is a multi-line block in plain text, a single JSON
     record in JSONL. A line over a MiB is not read: it is the prompt text
-    the model echoed, and one such quote at the file's tail would drag the
-    parse boundary to EOF and undo the whole saving.
+    the model echoed, and decoding it is pure cost - the scan boundary is
+    located from raw bytes before any line is read, so such a quote cannot
+    drag the parse to the file's tail.
     """
     is_json = _is_jsonl(path)
     with open(path, "rb") as f:
@@ -782,20 +785,16 @@ def iter_records(path: str):
                 yield {"type": None, "msg": msg}, pos
 
 
-# The load-phase markers, spelled as a JSONL record spells them: the msg
-# field's first bytes. That prefix is part of the needle on purpose - an
-# unanchored hunt for the bare words is unsafe here, because a log
-# holds the string `fit_memory_breakdown` dozens of times inside prompt text the
-# model itself echoed, and one such quote at the file's tail would drag the
-# parse boundary to EOF and undo the whole saving. Both JSONL spellings are
-# searched: llama.cpp writes `"msg":"..."` compact, a hand-written log
-# `"msg": "..."`. A quote that does carry the field shape only ever widens
-# the parsed region, and the anchored RE_* patterns still decide what counts.
 # The load-phase markers, spelled as the log's own format spells them.
-# A JSONL record carries the `"msg":"..."` prefix; a plain-text line is
-# the message itself, and its end-of-line newline is what a quoted echo
-# does not carry. A bare spelling is never searched: a quote of the words
-# in the prompt text would widen the region and drag the boundary to EOF.
+# A JSONL record carries the `"msg":"..."` prefix - both spellings are
+# searched, llama.cpp writes it compact and a hand-written log spaces it -
+# and a plain-text line is the message itself, whose end-of-line newline is
+# what a quoted echo does not carry. A bare spelling is never searched: an
+# unanchored hunt for the words is unsafe, because a log holds them inside
+# prompt text the model itself echoed, and one such quote at the file's tail
+# would widen the parsed region and drag the boundary to EOF. A quote that
+# does carry the field shape only ever widens the region, and the anchored
+# RE_* patterns still decide what counts.
 LOADED_MARKS = (b'"msg":"srv  server_run_i: model loaded',
                 b'"msg": "srv  server_run_i: model loaded')
 LOADED_MARKS_PLAIN = (b'srv  server_run_i: model loaded\n',)
@@ -842,8 +841,9 @@ def scan_boundary(path: str) -> int | None:
 def file_records(whole: dict, path: str) -> dict:
     """The bucket of log figures that describe one GGUF.
 
-    Keyed by the path the log spells, which is what locate_files matches back
-    to. A record with no `loaded meta data` line before it (a plain-text log,
+    Keyed by the path the log spells - the spelling half of every located
+    (path, spelling) pair, which is how `_log_says` finds a file's figures.
+    A record with no `loaded meta data` line before it (a plain-text log,
     say) has no file to name, so it lands under the None key and only ever
     prints as "the log states" beside no file.
     """
@@ -1253,11 +1253,12 @@ def scan_log(path: str) -> dict:
     Where the scan stops: every fact above belongs to a load pass, and a live
     log's every following second is request chatter - on a log,
     all but the first few thousand records. `scan_boundary` locates the last
-    `model loaded` line in raw bytes and parsing stops at that line, UNLESS a
-    newer `load_tensors: loading model tensors` marker sits beyond it (a run
-    whose load never finished, or an echoed quote of the marker), where the
-    whole file is parsed as it always was. The fit breakdown the Compute Buffer
-    row reads is the last one the load phase prints; a breakdown llama.cpp
+    `model loaded` line in raw bytes and parsing stops at that line, full
+    stop: nothing after it is read, whether a newer pass-open or a shutdown
+    breakdown follows; a log whose load never finished states no `model
+    loaded` line at all, and then the whole file is read. The fit breakdown
+    the Compute Buffer row reads is the last one the load phase prints; a
+    breakdown llama.cpp
     prints after the load (the shutdown one) is no longer read, and a slight
     deviation in one log is not worth the hundredfold read that reading on
     would cost.
@@ -1579,8 +1580,8 @@ def die(msg: str) -> int:
 
 
 def parse_args(argv: list) -> "argparse.Namespace":
-    """CLI: --no-color, --no-header, --no-footer, --sort-column, then the
-    positionals (log, shards)."""
+    """CLI: --no-color, --no-header, --no-footer, --no-source, --sort-column,
+    then the positionals (log, shards)."""
     parser = argparse.ArgumentParser(
         description="Read a llama.cpp verbose log and the model's GGUF "
                     "shards; print a per-category memory budget table.")
@@ -2503,8 +2504,8 @@ def _moe_block(facts):
         return None
     where = place_of(moe["device"])
     # The host-experts figure this ratio is taken against is the `Experts`
-    # row's own RAM cell, printed 8 rows above in GiB; restating it in MiB
-    # here is the same number twice, so the ratio stands alone.
+    # row's own RAM cell, printed elsewhere in the table in GiB; restating it
+    # in MiB here is the same number twice, so the ratio stands alone.
     row = _fmt_row("MoE CACHE", None, _mib(moe["cache_mib"]),
                    _place(_mib(moe["cache_mib"]), where, "device"),
                    _place(_mib(moe["cache_mib"]), where, "host"), None,
