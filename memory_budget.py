@@ -21,17 +21,20 @@ records' sum - above the raw `size =` figure, because the file pads every tensor
 to a 4 KiB page.
 
 Usage:
-    python3 memory_budget.py [--no-color] [--no-header] [--no-footer] [--no-source]
-                             [--sort-column total|vram|ram|disk|name] <log> [<shard> ...]
+    python3 memory_budget.py [--color on|off] [--header on|off] [--footer on|off]
+                             [--source on|off]
+                             [--sort total|vram|ram|disk|name] <log> [<shard> ...]
 
     <log> is required. Shards are optional: explicit args > located from the
     log's local paths (expanded to their split siblings). A bad flag, a missing
-    file, or an unlocatable model exits non-zero. --sort-column orders the
-    table's rows - the roots and the children under them - by its column,
-    largest first; a dash cell sinks below every figure. The default (total)
-    ranks both, keeping the root order the table has always printed. `name`
-    orders the rows alphabetically instead: two configs' frames then print in
-    the same order, so a diff lights up only the changed cells.
+    file, or an unlocatable model exits non-zero. The first option of every
+    flag is its default: --color on, --header off, --footer off, --source off,
+    --sort total. --sort orders the table's rows - the roots and the children
+    under them - by its column, largest first; a dash cell sinks below every
+    figure. The default (total) ranks both, keeping the root order the table
+    has always printed. `name` orders the rows alphabetically instead: two
+    configs' frames then print in the same order, so a diff lights up only the
+    changed cells.
 """
 import argparse
 import json
@@ -1583,20 +1586,24 @@ def die(msg: str) -> int:
 
 
 def parse_args(argv: list) -> "argparse.Namespace":
-    """CLI: --no-color, --no-header, --no-footer, --no-source, --sort-column,
-    then the positionals (log, shards)."""
+    """CLI: --color, --header, --footer, --source (each on|off), --sort,
+    then the positionals (log, shards). The first option of every flag is
+    its default: color on, header/footer/source off, sort total."""
     parser = argparse.ArgumentParser(
         description="Read a llama.cpp verbose log and the model's GGUF "
                     "shards; print a per-category memory budget table.")
-    parser.add_argument("--no-color", action="store_true",
-                        help="disable ANSI color in the table")
-    parser.add_argument("--no-header", action="store_true",
-                        help="suppress the header block (model, log, and the GGUF blocks)")
-    parser.add_argument("--no-footer", action="store_true",
-                        help="suppress the footnote section (the How-to-read list)")
-    parser.add_argument("--no-source", action="store_true",
-                        help="suppress the Source column (each row's provenance)")
-    parser.add_argument("--sort-column",
+    parser.add_argument("--color", choices=("on", "off"), default="on",
+                        help="ANSI color in the table's GiB cells (default: on)")
+    parser.add_argument("--header", choices=("on", "off"), default="off",
+                        help="the header block (model, log, and the GGUF blocks) "
+                             "(default: off)")
+    parser.add_argument("--footer", choices=("on", "off"), default="off",
+                        help="the footnote section (the How-to-read list) "
+                             "(default: off)")
+    parser.add_argument("--source", choices=("on", "off"), default="off",
+                        help="the Source column (each row's provenance) "
+                             "(default: off)")
+    parser.add_argument("--sort",
                         choices=("total", "vram", "ram", "disk", "name"),
                         default="total",
                         help="sort the table's rows - roots and their children - "
@@ -2242,7 +2249,7 @@ COLUMNS = (
     ("DISK GiB", 10),
 )
 GIB_COLS = (2, 3, 4, 5)
-# The --sort-column flag's name for each sortable figure column: the flag
+# The --sort flag's name for each sortable figure column: the flag
 # names a column and this mapping is the one place its name becomes the index
 # a step reads through row.cell(idx). Every GIB column is sortable; the Tensors
 # count column never is, so it is not in this map either. `name` is not a
@@ -2310,25 +2317,25 @@ def _table_format(col_w: int) -> str:
     return " ".join(parts)
 
 
-def _source_cell(line: str, source: str, no_source: bool = False) -> str:
+def _source_cell(line: str, source_text: str, show_source: bool = False) -> str:
     """The Source column, appended to a line already set to its columns: two
     spaces, then what that line's figures came from - the header's own label,
     or the rule's dashes. A row whose Source cell is empty keeps the two spaces
     and prints nothing after them, so the columns end where the numbers do.
-    Under --no-source the column is suppressed entirely: the line ends where the
-    numbers do, with no appended two spaces."""
-    if no_source:
+    Under --source off the column is suppressed entirely: the line ends where
+    the numbers do, with no appended two spaces."""
+    if not show_source:
         return line
-    return line + "  " + source
+    return line + "  " + source_text
 
 
-def _rule(col_w: int, no_source: bool = False) -> str:
+def _rule(col_w: int, show_source: bool = False) -> str:
     """The rule under the header and the one over the TOTAL row: the same
     columns the data rows print, dashed, and the Source column dashed too
-    (unless --no-source suppresses it)."""
+    (unless --source off suppresses it)."""
     return _source_cell(_table_format(col_w).format(
         *["-" * _width(idx, col_w) for idx in range(len(COLUMNS))]),
-        "-" * 10, no_source)
+        "-" * 10, show_source)
 
 
 def _mark_cols(rows) -> tuple:
@@ -2350,7 +2357,7 @@ def _col_sum(rows, idx: int) -> float | None:
 
 
 def _print_row(row: Row, col_w: int, col_colors: dict | None,
-               no_source: bool = False) -> str:
+               show_source: bool = False) -> str:
     """Print one row: apply the `<=` mark, format the columns, and wrap the
     GiB cells in their color. The mark is applied here and not baked into the
     cell text, so a test can read the number and the mark apart, and so a
@@ -2365,7 +2372,7 @@ def _print_row(row: Row, col_w: int, col_colors: dict | None,
         value = row.cell(idx)
         marked = idx != 0 and idx in row.max_cols and value != "-"
         parts.append(_print_cell(idx, value, marked, _width(idx, col_w), col_colors))
-    return _source_cell(" ".join(parts), row.source, no_source)
+    return _source_cell(" ".join(parts), row.source, show_source)
 
 
 def _print_cell(idx, value, marked, width, col_colors):
@@ -2376,7 +2383,7 @@ def _print_cell(idx, value, marked, width, col_colors):
     return cell.ljust(width) if idx == 0 else cell.rjust(width)
 
 
-def _build_color_maps(all_rows: list, root_rows: list, no_color: bool) -> dict:
+def _build_color_maps(all_rows: list, root_rows: list, color: bool) -> dict:
     """Build the per-column color maps. The TOTAL row's value per column
     is the sum of the root rows' values in that column. Every row (root and
     child) is coloured by the fraction of the column's total it occupies:
@@ -2386,7 +2393,7 @@ def _build_color_maps(all_rows: list, root_rows: list, no_color: bool) -> dict:
     while printing the mark outside it."""
     col_totals = {idx: _col_sum(root_rows, idx) or 0.0 for idx in GIB_COLS}
     col_colors: dict = {idx: {} for idx in GIB_COLS}
-    if not no_color:
+    if color:
         for r in all_rows:
             for idx in GIB_COLS:
                 val = r.cell(idx)
@@ -2882,8 +2889,8 @@ def _runtime_block(facts):
     return _gib(comp_bytes + ssm_bytes + cublas_bytes), [parent] + subs
 
 
-def _sort_blocks(blocks: list, sort_column: str) -> None:
-    """Order the blocks' rows by `sort_column`, in place: the root rows and
+def _sort_blocks(blocks: list, sort: str) -> None:
+    """Order the blocks' rows by `sort`, in place: the root rows and
     the children under them, each parent staying first.
 
     A figure column ranks the rows largest first. The root rows carry the
@@ -2900,13 +2907,13 @@ def _sort_blocks(blocks: list, sort_column: str) -> None:
     and a diff lights up only the changed cells - figures change in place
     instead of moving blocks.
     """
-    if sort_column == "name":
+    if sort == "name":
         for _g, rows in blocks:
             head, rest = rows[0], sorted(rows[1:], key=lambda r: r.name)
             rows[:] = [head] + rest
         blocks.sort(key=lambda b: b[1][0].name)
         return
-    idx = SORT_COLS[sort_column]
+    idx = SORT_COLS[sort]
 
     def rank(cell):
         return float(cell) if cell != "-" else float("-inf")
@@ -2918,11 +2925,11 @@ def _sort_blocks(blocks: list, sort_column: str) -> None:
     blocks.sort(key=lambda b: (rank(b[1][0].cell(idx)), b[0]), reverse=True)
 
 
-def build_rows(facts: Facts, sort_column: str = "total"):
+def build_rows(facts: Facts, sort: str = "total"):
     """Build the table's rows as Row objects, without rendering to text.
 
     Returns (all_rows, root_rows): every row of the table (including the
-    TOTAL row) and the root rows (one per block). `sort_column` orders the
+    TOTAL row) and the root rows (one per block). `sort` orders the
     table's rows - the roots and the children under them - by its column,
     largest first; the default keeps the root order the table has always
     printed, and `name` orders them alphabetically. A test reads a Row's
@@ -2936,7 +2943,7 @@ def build_rows(facts: Facts, sort_column: str = "total"):
         b = block(facts)
         if b is not None:
             blocks.append(b)
-    _sort_blocks(blocks, sort_column)
+    _sort_blocks(blocks, sort)
     root_rows = [rows[0] for _g, rows in blocks]
     # The TOTAL row is the root rows summed once each, and it is always the
     # last row of all_rows, which is how the render step reaches it.
@@ -2950,33 +2957,33 @@ def build_rows(facts: Facts, sort_column: str = "total"):
     return all_rows, root_rows
 
 
-def build_table(facts: Facts, no_color: bool = False, no_footer: bool = False,
-                sort_column: str = "total", no_source: bool = False) -> str:
+def build_table(facts: Facts, color: bool = True, footer: bool = False,
+                show_source: bool = False, sort: str = "total") -> str:
     """Render the budget table from the gathered facts, and return its text.
 
     The facts are the parsed + computed figures the table reads: the TENSORS
     categories and their sums, the KV / recurrent / MoE / projector / draft
     rows, the fit and scratch figures, and the chosen pass + whole log.
-    `sort_column` orders the table's rows - roots and their children - by its
+    `sort` orders the table's rows - roots and their children - by its
     column, largest first; the default keeps the root order the table has
     always printed, and `name` orders them alphabetically. The printed table
-    - header line, rows, TOTAL, and (unless no_footer) the footnote - is
+    - header line, rows, TOTAL, and (with footer) the footnote - is
     returned as a string; this function prints nothing, so a test can feed a
     facts dict and check the rows without a log, a GGUF, or a full render.
     """
-    all_rows, root_rows = build_rows(facts, sort_column)
+    all_rows, root_rows = build_rows(facts, sort)
     col_w = max(len(r.name) for r in all_rows)
 
-    col_colors = _build_color_maps(all_rows, root_rows, no_color)
+    col_colors = _build_color_maps(all_rows, root_rows, color)
 
     out = []
     out.append(_source_cell(_table_format(col_w).format(
-        *[label for label, _w in COLUMNS]), "Source", no_source))
-    out.append(_rule(col_w, no_source))
+        *[label for label, _w in COLUMNS]), "Source", show_source))
+    out.append(_rule(col_w, show_source))
     # Every row but the TOTAL one prints coloured, in the order it was built;
     # build_rows puts the TOTAL row last, which is how it is reached here.
     for r in all_rows[:-1]:
-        out.append(_print_row(r, col_w, col_colors, no_source))
+        out.append(_print_row(r, col_w, col_colors, show_source))
 
     # Total counts every root row once. Its placement columns add up only the
     # rows that name a buffer, so they can fall short of the Total column: the
@@ -2985,8 +2992,8 @@ def build_table(facts: Facts, no_color: bool = False, no_footer: bool = False,
     # log, so the frame prints both figures and states no gap. It prints
     # uncoloured: a fraction of its own column would colour a row that IS that
     # column's total.
-    out.append(_rule(col_w, no_source))
-    out.append(_print_row(all_rows[-1], col_w, None, no_source))
+    out.append(_rule(col_w, show_source))
+    out.append(_print_row(all_rows[-1], col_w, None, show_source))
 
     # The footnote is a list of what THIS frame shows: one item per mark a reader
     # can misread and per figure no record states, in the order the reader meets
@@ -2995,7 +3002,7 @@ def build_table(facts: Facts, no_color: bool = False, no_footer: bool = False,
     # frame never prints is a line the reader has to check is not about the table
     # in front of them, and the per-category prose that used to sit here restated
     # rules this module's docstring already states once.
-    if not no_footer:
+    if footer:
         out.append("")
         out.append("How to read the table:")
         out.extend(_build_footnote(all_rows))
@@ -3053,15 +3060,15 @@ def main() -> int:
         return die(headers.err)
 
     facts = gather_facts(L, resolved, headers)
-    if not args.no_header:
+    if args.header == "on":
         print(build_header(L, resolved, headers))
     # ---- the table ----------------------------------------------------------
     # The table is built by build_table, which takes the gathered facts and
     # returns the printed text; main() prints it. The accounting rules (the
     # root rows, the fold, the `<=` mark, the TOTAL, the footnote) all live
     # behind that seam, so a test can feed a facts dict and check the rows.
-    print(build_table(facts, args.no_color, args.no_footer, args.sort_column,
-                      args.no_source))
+    print(build_table(facts, color=args.color == "on", footer=args.footer == "on",
+                      show_source=args.source == "on", sort=args.sort))
 
     return 0
 

@@ -133,7 +133,9 @@ sits next to a live VRAM reading.
 
 ## Cross-check: the `Buffers:` line against the placement columns
 
-The header prints the chosen pass's own buffer totals:
+With `--header on`, the header prints the chosen pass's own buffer totals — the
+cross-check below reads that `Buffers:` line and the `Log:`/`parsed` input lines,
+all header output:
 
 ```
 Buffers:  <backend> <size> GiB in <count>, … (log)

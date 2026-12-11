@@ -106,9 +106,11 @@ def make_gguf(path, tensors=(), fields=()):
     return path
 
 
-def run_budget(log_path, shard_paths):
-    """Run memory_budget.py's main(), capturing stdout."""
-    out, _err, _code = run_cli(*([log_path] + list(shard_paths)))
+def run_budget(log_path, shard_paths, flags=()):
+    """Run memory_budget.py's main(), capturing stdout. `flags` are CLI flags
+    prepended to the positionals, for a test whose frame needs a part the
+    defaults suppress (the header block, the footnote, the Source column)."""
+    out, _err, _code = run_cli(*flags, *([log_path] + list(shard_paths)))
     return out
 
 
@@ -277,7 +279,7 @@ def test_cublas_row_iff_log_cc():
     all_rows, root_rows = mb.build_rows(facts)
     assert not any("RUNTIME" in r.name for r in all_rows), facts
     assert not any("cuBLAS" in r.name for r in all_rows), facts
-    out = mb.build_table(facts, no_color=True)
+    out = mb.build_table(facts, color=False, footer=True)
     assert "(llama.cpp code)" not in out, out  # and no llama.cpp-code footnote item
 
     # cc 12.0 in the log: the workspaces row, on its own, at 8 x 32 MiB
@@ -583,7 +585,7 @@ def test_the_max_mark_reaches_only_cells_that_include_a_max():
     assert 4 not in parent.max_cols, parent
     assert 2 in total.max_cols and 3 in total.max_cols, total
     assert 4 not in total.max_cols, total
-    out = mb.build_table(facts, no_color=True)
+    out = mb.build_table(facts, color=False, footer=True)
     lines = out.splitlines()
     head = lines[:next(i for i, ln in enumerate(lines) if ln.startswith("Category"))]
     assert not any("<=" in ln for ln in head), "\n".join(head)
@@ -620,7 +622,7 @@ def test_column_width_fits_longest_name():
     facts = base_facts()
     facts["cc"] = 12.0
     facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)
-    out = mb.build_table(facts, no_color=True)
+    out = mb.build_table(facts, color=False)
     lines = out.splitlines()
     sep = next(ln for ln in lines if ln.startswith("-"))
     col_w = len(sep.split()[0])
@@ -639,16 +641,16 @@ def test_column_width_fits_longest_name():
     assert checked > 0, "no data rows found"
 
 
-def test_no_source_suppresses_the_source_column():
-    """--no-source drops the Source column entirely: the header loses its
-    Source label and every line ends at the numeric grid, where the default
+def test_source_off_suppresses_the_source_column():
+    """--source off drops the Source column entirely: the header loses its
+    Source label and every line ends at the numeric grid, where --source on
     appends two spaces plus each row's provenance past it."""
     facts = base_facts()
     facts["cc"] = 12.0
     facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)
-    kw = dict(no_color=True, no_footer=True)
-    plain = mb.build_table(facts, **kw)
-    nosrc = mb.build_table(facts, no_source=True, **kw)
+    kw = dict(color=False, footer=False)
+    plain = mb.build_table(facts, show_source=True, **kw)
+    nosrc = mb.build_table(facts, **kw)
     header = lambda text: next(l for l in text.splitlines()
                                if l.startswith("Category"))
     assert "Source" in header(plain), plain
@@ -948,7 +950,7 @@ def test_two_model_ggufs_stay_separate_models():
         'print_info: file size   = 1.00 GiB (8.00 BPW)',
         MODEL_LOADED,
     ])
-    out = run_budget(log, [])
+    out = run_budget(log, [], ["--header", "on"])
     # each block names itself on its own line, and the model's block carries
     # the log's `file type` string while the second model's block does not: that
     # record was keyed to the model file, and no figure may cross the two.
@@ -993,7 +995,7 @@ def test_explicit_shards_stay_separate_models():
         'print_info: file size   = 1.00 GiB (8.00 BPW)',
         MODEL_LOADED,
     ])
-    out = run_budget(log, [a, b])
+    out = run_budget(log, [a, b], ["--header", "on"])
     lines = out.splitlines()
     # one block per GGUF, and the provenance line says where they came from
     assert any(l.startswith("  model (1 file, I8):") for l in lines), out
@@ -1043,7 +1045,7 @@ def test_explicit_shards_pull_in_the_log_projector():
         "srv    load_model: loaded multimodal model, '/models/hub/mmproj-exp_proj.gguf'",
         MODEL_LOADED,
     ])
-    out = run_budget(log, [a])
+    out = run_budget(log, [a], ["--header", "on", "--source", "on"])
     lines = out.splitlines()
     # the projector is its own block, with its own total, and the provenance
     # line names where it came from
@@ -1085,7 +1087,7 @@ def test_an_explicit_shard_budgets_its_whole_split():
         LOAD_PASS_MMAP,
         MODEL_LOADED,
     ])
-    out = run_budget(log, [head])
+    out = run_budget(log, [head], ["--header", "on"])
     # one block, both shards listed, and the log's figures for that model on
     # its total line: they come from the head's records, which is the path the
     # siblings are entered under.
@@ -1111,7 +1113,7 @@ def test_per_file_config_attribution():
         LOAD_PASS_MMAP,
         MODEL_LOADED,
     ])
-    out = run_budget(log, [])
+    out = run_budget(log, [], ["--header", "on"])
     # the header describes the model file, and the model file's own figures:
     # the block's parenthetical counts the model file's tensors (7), never
     # the second file's 99
@@ -1169,7 +1171,7 @@ def test_the_mmap_kv_record_splits_device_and_disk():
         ' K (q8_0): 48.00 MiB, V (q8_0): 48.00 MiB',
         MODEL_LOADED,
     ])
-    out = run_budget(log, [shard])
+    out = run_budget(log, [shard], ["--source", "on"])
     rows = table_cells(out)
     parent = rows["KV CACHE"]
     inst = next(r for n, r in rows.items()
@@ -1398,7 +1400,7 @@ def test_the_frame_names_no_pass():
                                 {"kind": "device", "name": "CUDA0",
                                  "compute": 300.0}]}}) + "\n")
         f.write(rec(MODEL_LOADED, t=1007))
-    out = run_budget(log, [shard])
+    out = run_budget(log, [shard], ["--header", "on", "--source", "on"])
     assert "pass" not in out, out  # no pass index, and no "the pass's" clause
     rows = table_cells(out)
     assert rows["COMPUTE BUFFER"]["Source"] == "log fit", rows["COMPUTE BUFFER"]
@@ -1431,7 +1433,7 @@ def test_a_split_model_shard_count_is_not_an_extra_gguf():
             "llama_model_loader: additional %d GGUFs metadata loaded" % extra,
             MODEL_LOADED,
         ])
-        out = run_budget(log, [])
+        out = run_budget(log, [], ["--header", "on"])
         assert "model (2 files)" in out, out
         stated = "more GGUF's metadata loaded" in out
         assert stated == want, (name, extra, out)
@@ -1614,7 +1616,7 @@ def test_no_header_line_restates_the_table():
         LOAD_PASS_MMAP,
         MODEL_LOADED,
     ])
-    out = run_budget(log, [])
+    out = run_budget(log, [], ["--header", "on"])
     for ln in out.splitlines():
         assert not ln.startswith(("Model file:", "File:", "Tensors:")), ln
     # the block states the file, the log's figures and the type it is quantised
@@ -1654,7 +1656,7 @@ def test_the_model_block_prints_only_a_log_disagreement():
         LOAD_PASS_MMAP,
         'load_tensors: CUDA0 model buffer size =  1024.00 MiB',
         MODEL_LOADED,
-    ]), [])
+    ]), [], ["--header", "on"])
     totals = [ln.strip() for ln in out.splitlines()
               if ln.strip().startswith("total:")]
     assert any(t.endswith("GiB") for t in totals), out  # the model's, bare
@@ -1669,7 +1671,7 @@ def test_the_model_block_prints_only_a_log_disagreement():
         LOAD_PASS_MMAP,
         'load_tensors: CUDA0 model buffer size =  1024.00 MiB',
         MODEL_LOADED,
-    ]), [])
+    ]), [], ["--header", "on"])
     assert any("log's own records disagree: 1 tensors, 5.00 GiB" in ln
                for ln in out2.splitlines()), out2
 
@@ -1687,7 +1689,7 @@ def test_the_footnote_explains_only_the_llama_cpp_source_rows_it_prints():
     all_rows, root_rows = mb.build_rows(facts)
     assert not any("RUNTIME" in r.name for r in all_rows)
     assert not any("cuBLAS" in r.name for r in all_rows)
-    out = mb.build_table(facts, no_color=True)
+    out = mb.build_table(facts, color=False, footer=True)
     assert "(llama.cpp code)" not in out, out  # no llama.cpp code row, so no item
     assert not any("state_size" in ln for ln in out.splitlines()), out
 
@@ -1697,7 +1699,7 @@ def test_the_footnote_explains_only_the_llama_cpp_source_rows_it_prints():
     facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)
     all_rows, root_rows = mb.build_rows(facts)
     assert any(r.name == "cuBLAS WORKSPACES" for r in root_rows)
-    out2 = mb.build_table(facts, no_color=True)
+    out2 = mb.build_table(facts, color=False, footer=True)
     lines = out2.splitlines()
     idx = next(i for i, ln in enumerate(lines)
                if ln.startswith(" - cuBLAS WORKSPACES (llama.cpp code): "))
@@ -1727,7 +1729,7 @@ def test_the_footnote_lists_only_what_this_frame_prints():
     facts["cc"] = None
     facts["cublas_bytes"] = 0
     facts["ssm_bytes"] = 0
-    out = mb.build_table(facts, no_color=True)
+    out = mb.build_table(facts, color=False, footer=True)
     items = [ln for ln in out.splitlines() if ln.startswith(" - ")]
     assert not items, out  # no marks, no derived rows: the list is empty
 
@@ -1737,7 +1739,7 @@ def test_the_footnote_lists_only_what_this_frame_prints():
     facts["cc"] = 12.0
     facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)
     all_rows, _root_rows = mb.build_rows(facts)
-    out2 = mb.build_table(facts, no_color=True)
+    out2 = mb.build_table(facts, color=False, footer=True)
     items2 = [ln for ln in out2.splitlines()
               if ln.startswith(" - ")]
 
@@ -1772,7 +1774,7 @@ def test_the_other_row_names_its_unclassified_tensors():
     other = row_named(all_rows, "Other")
     assert other.count == "2", other
     assert other.source == "GGUF + log", other
-    out = mb.build_table(facts, no_color=True)
+    out = mb.build_table(facts, color=False)
     assert not any("WARNING" in ln for ln in out.splitlines()), out
 
 
@@ -2143,7 +2145,7 @@ def test_build_table_from_facts():
         "ssm_bytes": 1_000_000_000, "cublas_bytes": 256_000_000,
         "cc": 12.0,
     }
-    text = mb.build_table(facts, no_color=True)
+    text = mb.build_table(facts, color=False, footer=True)
 
     # The header line
     assert "Category" in text
@@ -2211,7 +2213,7 @@ def test_color_gradient_applies_per_column():
     and child) is coloured; a parent's fraction is the sum of its
     children's, so the percentages add up."""
     f = _color_facts()
-    out = mb.build_table(f, no_color=False)
+    out = mb.build_table(f, color=True)
     ansi = re.findall(r"\x1b\[[0-9;]*m", out)
     assert ansi, "no ANSI codes in the colored output"
     # The TOTAL row must not be coloured: strip it and check the rest.
@@ -2237,7 +2239,7 @@ def test_color_gradient_applies_per_column():
 def test_color_excludes_total_and_dashes():
     """The TOTAL row and every dash carry no ANSI code at all."""
     f = _color_facts()
-    out = mb.build_table(f, no_color=False)
+    out = mb.build_table(f, color=True)
     lines = out.splitlines()
     total_idx = next(i for i, ln in enumerate(lines) if ln.startswith("TOTAL"))
     assert "\x1b[" not in lines[total_idx], ("TOTAL row is coloured",
@@ -2253,11 +2255,11 @@ def test_color_excludes_total_and_dashes():
                 assert after != "-", ("a dash is coloured", ln)
 
 
-def test_no_color_flag_strips_ansi():
-    """With no_color=True the output carries no ANSI escape at all."""
+def test_color_off_strips_ansi():
+    """With color=False the output carries no ANSI escape at all."""
     f = _color_facts()
-    out = mb.build_table(f, no_color=True)
-    assert "\x1b[" not in out, ("no_color=True still carries ANSI",
+    out = mb.build_table(f, color=False)
+    assert "\x1b[" not in out, ("color=False still carries ANSI",
                                 out[:200])
     # And the numbers are still there, just uncoloured.
     assert "0.25" in out and "0.50" in out and "1.00" in out
@@ -2532,7 +2534,7 @@ def test_lora_block_prints_its_own_total():
     keyed to the `loading lora adapter from` record.
     """
     log = _lora_frame("block")
-    out = run_budget(log, [])
+    out = run_budget(log, [], ["--header", "on"])
     lines = out.splitlines()
     # the lora block names itself on its own line
     assert any(l.startswith("  lora (1 file):") for l in lines), out
@@ -2612,7 +2614,7 @@ def test_no_lora_prints_no_lora_row():
         LOAD_PASS_MMAP,
         MODEL_LOADED,
     ])
-    out = run_budget(log, [])
+    out = run_budget(log, [], ["--header", "on"])
     lines = out.splitlines()
     # no lora block and no LoRA row
     assert not any(l.startswith("  lora (") for l in lines), out
@@ -2653,8 +2655,8 @@ def _sort_facts(kv_place, kv_mib=409.6):
     return f
 
 
-def test_sort_column_vram_orders_root_rows():
-    """--sort-column vram orders the root rows by their VRAM cell, largest
+def test_sort_vram_orders_root_rows():
+    """--sort vram orders the root rows by their VRAM cell, largest
     first, and ranks the children under them alike: Embeddings states no
     VRAM, so its dash sinks below Attention's 0.25 GiB."""
     all_rows, _roots = mb.build_rows(_sort_facts("device"), "vram")
@@ -2665,7 +2667,7 @@ def test_sort_column_vram_orders_root_rows():
     assert kids == ["  Attention", "  Embeddings"], kids
 
 
-def test_sort_column_name_orders_rows_alphabetically():
+def test_sort_name_orders_rows_alphabetically():
     """`name` orders the rows alphabetically, not by figure: KV CACHE prints
     above TENSORS (K before T) where the Total order prints TENSORS first,
     and the children rank by name - Attention above Embeddings - with the
@@ -2677,14 +2679,14 @@ def test_sort_column_name_orders_rows_alphabetically():
     assert all_rows[-1].name == "TOTAL"
 
 
-def test_sort_column_ram_orders_root_rows():
-    """--sort-column ram orders the root rows by their RAM cell, largest
+def test_sort_ram_orders_root_rows():
+    """--sort ram orders the root rows by their RAM cell, largest
     first: the host-placed KV row (0.40 GiB) above TENSORS's 0.25 GiB."""
     all_rows, _roots = mb.build_rows(_sort_facts("host"), "ram")
     assert _root_names(all_rows) == ["KV CACHE", "TENSORS"]
 
 
-def test_sort_column_disk_sinks_dash_rows():
+def test_sort_disk_sinks_dash_rows():
     """A dash cell sinks below every figure: the KV row states no placement,
     so a disk sort prints TENSORS's 0.25 GiB first and the KV row last -
     though the default order, by Total, prints the KV row (1.00 GiB) first.
@@ -2707,7 +2709,7 @@ def test_sort_column_disk_sinks_dash_rows():
 
 def test_default_sort_is_the_total_order():
     """Without the flag the frame prints in the order it has always printed:
-    the root rows by Total, largest first - and `--sort-column total` is that
+    the root rows by Total, largest first - and `--sort total` is that
     same order, so the default frame is unchanged."""
     f = _sort_facts("device")
     default, _ = mb.build_rows(f)
@@ -2732,7 +2734,7 @@ def test_default_sort_ranks_children_too():
     assert kids == ["SSM Scratch", "Nextn Buffer (h_nextn)"]
 
 
-def test_sort_column_total_tie_break_keeps_the_exact_order():
+def test_sort_total_tie_break_keeps_the_exact_order():
     """Two root rows whose totals round to the same cell but differ exactly
     print in exact-total order. Both Total cells print "0.50", but the KV
     row's exact figure (0.500390625 GiB) is above TENSORS's (0.50 GiB), so
@@ -2754,7 +2756,7 @@ def test_sort_column_total_tie_break_keeps_the_exact_order():
     assert _root_names(all_rows) == ["KV CACHE", "TENSORS"]
 
 
-def test_sort_column_footnote_follows_the_rows():
+def test_sort_footnote_follows_the_rows():
     """The footnote lists its items in the order the reader meets them, so a
     sorted frame lists them in the sorted order: once RUNTIME (0.49 GiB VRAM)
     sorts above TENSORS (0.10 GiB VRAM), RUNTIME's derived rows are listed
@@ -2770,8 +2772,8 @@ def test_sort_column_footnote_follows_the_rows():
     f["cublas_bytes"] = 256000000
     f["cc"] = 9.0          # the cuBLAS row raises its item only with a stated cc
 
-    def items(sort_column):
-        out = mb.build_table(f, no_color=True, sort_column=sort_column)
+    def items(sort):
+        out = mb.build_table(f, color=False, footer=True, sort=sort)
         return [ln[3:].split(":")[0] for ln in out.splitlines()
                 if ln.startswith(" - ")]
 
@@ -2783,18 +2785,18 @@ def test_sort_column_footnote_follows_the_rows():
                              "load_mode derivation"]
 
 
-def test_invalid_sort_column_exits_nonzero():
+def test_invalid_sort_exits_nonzero():
     """A value outside the four columns exits non-zero naming the choices."""
     shard = make_gguf(tmp("badsort.gguf"),
                       [("token_embd.weight", (4096, 256), I8, 0)])
     log = make_log_lines(tmp("badsort.log"), [LOAD_PASS_MMAP, MODEL_LOADED])
-    _out, err, code = run_cli("--sort-column", "bogus", log, shard)
+    _out, err, code = run_cli("--sort", "bogus", log, shard)
     assert code != 0
     assert "invalid choice" in err and "total" in err, err
 
 
-def test_sort_column_flag_reorders_the_cli_frame():
-    """--sort-column reaches the printed table: the KV row - device-placed by
+def test_sort_flag_reorders_the_cli_frame():
+    """--sort reaches the printed table: the KV row - device-placed by
     its per-layer `dev = ` record, 0.39 GiB VRAM under a 0.39 GiB Total -
     prints above TENSORS (0.25 GiB VRAM under a 0.50 GiB Total) once VRAM
     sorts, where the default Total order prints TENSORS first."""
@@ -2819,10 +2821,36 @@ def test_sort_column_flag_reorders_the_cli_frame():
         return [n for n in rows if rows[n]["is_root"] and n != "TOTAL"]
 
     assert root_order([log, shard]) == ["TENSORS", "KV CACHE"]
-    assert root_order(["--sort-column", "vram", log, shard]) == ["KV CACHE", "TENSORS"]
+    assert root_order(["--sort", "vram", log, shard]) == ["KV CACHE", "TENSORS"]
     # `name` reaches the printed frame too: alphabetical, KV CACHE (K) above
     # TENSORS (T), where the default Total order prints TENSORS first.
-    assert root_order(["--sort-column", "name", log, shard]) == ["KV CACHE", "TENSORS"]
+    assert root_order(["--sort", "name", log, shard]) == ["KV CACHE", "TENSORS"]
+
+
+def test_default_frame_omits_header_footer_and_source():
+    """The default render prints just the table: no header block, no footnote,
+    no Source column. `--header on` restores the header and the Log:/parsed
+    input-fingerprint lines check.py's render note reads."""
+    shard = make_gguf(tmp("defaultframe.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = make_log_lines(tmp("defaultframe.log"), [
+        "srv    load_model: local path '%s'" % shard,
+        LOAD_PASS_MMAP,
+        MODEL_LOADED,
+    ])
+    out = run_budget(log, [shard])
+    lines = out.splitlines()
+    # the default frame is the bare table: no header block, no footnote
+    assert not any(l.startswith(("Model:", "Log:", "  model (")) for l in lines), out
+    assert not any("How to read the table:" in l for l in lines), out
+    # and no Source column in the table's own header line
+    assert "Source" not in next(l for l in lines if l.startswith("Category")), out
+    # the table itself is still printed
+    assert any(l.startswith("TENSORS") for l in lines), out
+    # --header on brings the header block and the fingerprint lines back
+    out2 = run_budget(log, [shard], ["--header", "on"])
+    assert any(l.startswith("Model:") for l in out2.splitlines()), out2
+    assert any(l.startswith("Log:") for l in out2.splitlines()), out2
 
 
 if __name__ == "__main__":

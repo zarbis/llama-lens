@@ -219,7 +219,11 @@ def _render_steps(steps, golden_dir, logs_dir):
         steps.append(("render", logs_dir, False,
                       "no .log in this directory (pass --logs-dir)", 0.0, ""))
     for name in named:
-        cmd = [PY, BUDGET, os.path.join(logs_dir, name)]
+        # The header block carries the frame's input fingerprint - the `Log:`
+        # and `parsed` lines this step's note and the golden's moved-detection
+        # both read - so the render asks for it explicitly rather than relying
+        # on the default frame, which prints no header.
+        cmd = [PY, BUDGET, "--header", "on", os.path.join(logs_dir, name)]
         code, out = run_step(steps, "render", name, cmd, render_note)
         if golden_dir is not None and code == 0:
             ok, note = golden_step(name, out, golden_dir)

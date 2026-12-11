@@ -5,9 +5,10 @@ A lens on what a llama.cpp run costs in memory, by component.
 Point it at a single verbose `llama-server` log and it prints one budget table:
 what the run's load phase costs, category by category — tensor weights by type,
 KV cache, MoE cache, projector, draft / second model, LoRA adapter, recurrent
-state, and the runtime allocations — split across VRAM / RAM / DISK. Every
-printed number carries the record it came from (`GGUF`, `log`, or `derived`), so
-a reader can tell a measured figure from a worst-case estimate.
+state, and the runtime allocations — split across VRAM / RAM / DISK. With
+`--source on`, every printed number carries the record it came from (`GGUF`,
+`log`, or `derived`), so a reader can tell a measured figure from a worst-case
+estimate.
 
 ![demo](./demo-annotated.png)
 
@@ -36,14 +37,15 @@ Straight from the internet, no clone:
 - builds a table from the gathered facts
 - optionally colors cells green to red by their occupation percentage per device
 - prints a header validating the inputs and a footer with accounting details
+  (`--header on` / `--footer on`; both off by default)
 
 ## Safety gates
 
 - strictly read-only: inputs opened `open(path, "rb")`, output is STDOUT
 - reads only up to the `model loaded` line — safe to point at multi-GB logs,
   including one that is currently running and growing
-- the Source column separates direct observations (log / GGUF) from derived
-  estimates
+- the Source column (`--source on`) separates direct observations (log / GGUF)
+  from derived estimates
 
 ## Features
 
@@ -52,8 +54,10 @@ Straight from the internet, no clone:
 - plain-text (including colored) and JSONL logs
 - the model file can be overridden as a second argument (useful when
   container/host paths differ)
-- `--sort-column total|vram|ram|disk` orders the root rows by that column,
+- `--sort total|vram|ram|disk|name` orders the table's rows by that column,
   largest first; a dash cell sinks below every figure (default: total)
+- `--color`, `--header`, `--footer`, `--source` take `on|off`; the first option
+  of each is the default — color on, header/footer/source off
 
 ## Testing and limitations
 

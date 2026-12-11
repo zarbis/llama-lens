@@ -2,8 +2,10 @@
 
 A static-memory tool, not a dashboard. It reads **one llama.cpp verbose log** and
 **that model's GGUF shards** once and prints one budget table: what the run's load
-phase costs, category by category, with a header block naming what was loaded. No
-loop, no `/proc`, no NVML, no GPU — only the log is needed, never a running server.
+phase costs, category by category. The header block naming what was loaded, the
+Source column, and the footnote are opt-in (`--header on`, `--source on`,
+`--footer on`); the default frame is the bare table. No loop, no `/proc`, no NVML,
+no GPU — only the log is needed, never a running server.
 The GGUF index reader is inlined into `memory_budget.py`, so the checkout stands
 on its own.
 
@@ -21,7 +23,8 @@ on its own.
 
 There is no `logs/` directory: logs belong to wherever you run `llama-server`, so
 **a log path is required every run**, and the frame prints it in its own `Log:`
-line. `check.py`'s `--logs-dir DIR` names the logs directory — `$MONITOR_DIR/logs`
+line with `--header on`. `check.py`'s `--logs-dir DIR` names the logs directory —
+`$MONITOR_DIR/logs`
 when that variable is set, else this checkout's own `logs/` — and says which path
 it picked when that directory holds no `.log`.
 
@@ -54,9 +57,10 @@ sized for the worst case.
 
 **Cells and sources.**
 
-- Every number names its source — `GGUF`, `log`, `derived`, or a sentence saying
-  how a placement column was filled. A missing source is a labelled dash, never
-  `0` and never a guess: `Tensors —` means the source gives bytes, not tensors.
+- Every number names its source in the Source column, printed with `--source on`
+  — `GGUF`, `log`, `derived`, or a sentence saying how a placement column was
+  filled. A missing source is a labelled dash, never `0` and never a guess:
+  `Tensors —` means the source gives bytes, not tensors.
 - **A root row that has children — and `TOTAL` — prints no Source cell at all:**
   its cells are its children's cells, and the children name the sources. A leaf
   row always names its own, including a row the fold left alone.
@@ -103,7 +107,7 @@ sized for the worst case.
   `GIB_COLS` the four a step may sum, colour or mark. Steps reach a cell as
   `row.cell(idx)`; changing the table's shape is a change to those two names,
   not to every step that touches a column. `SORT_COLS` names each sortable
-  column the same way once: the `--sort-column` flag's name becomes an index
+  column the same way once: the `--sort` flag's name becomes an index
   through it, and the sort key is the root row's printed cell with the block's
   exact total as tie-break — so `total` prints the order the table has always
   printed.
@@ -116,8 +120,9 @@ sized for the worst case.
   is the log's own record applied to a name llama.cpp's tensor table puts in
   that layer, so it prints as plain `GGUF + log` — a derived mark on a figure
   the log did state would understate the record.
-- The footnote is one markdown list of what **that frame** shows, in the order
-  the reader meets them: the `<=` mark, then one item per derived row the frame
+- The footnote, printed with `--footer on`, is one markdown list of what **that
+  frame** shows, in the order the reader meets them: the `<=` mark, then one item
+  per derived row the frame
   printed — `load_mode derivation`, `SSM Scratch`, `cuBLAS Workspaces` (naming
   *that log's own* `CUDA : ARCHS` figure, not the generic formula) — each naming
   the input it is arithmetic on and, for the two scratch rows, what that input
@@ -260,11 +265,11 @@ sized for the worst case.
 
 **Frames.**
 
-- A frame names the input it read — the `Log:` line (file, size, mtime) and its
-  `parsed …` continuation (what fraction of the log's records the scan read) —
-  and two frames are comparable only when those lines match. A live log grows
-  and is truncated between runs, so quote a figure from a render, never from
-  memory.
+- A frame printed with `--header on` names the input it read — the `Log:` line
+  (file, size, mtime) and its `parsed …` continuation (what fraction of the log's
+  records the scan read) — and two frames are comparable only when those lines
+  match. A live log grows and is truncated between runs, so quote a figure from
+  a render, never from memory.
 - The GGUF reader is inlined: `parse_gguf_header`, `_parse_gguf_buffer`,
   `locate_gguf_split` and the enum constants live at the top of
   `memory_budget.py`.
@@ -273,10 +278,13 @@ sized for the worst case.
 
 - Render one log: `python3 memory_budget.py /path/to/verbose.log` — the log is
   positional and **required**; shards, if any, follow it; flags `-h`/`--help`,
-  `--sort-column total|vram|ram|disk` (orders the root rows by that column,
-  largest first; a dash cell sinks below every figure; the default prints the
-  order the table has always printed). A bad flag, a flag without its value, a
-  missing file, or an unlocatable model exits non-zero naming what was missing.
+  `--color on|off`, `--header on|off`, `--footer on|off`, `--source on|off`,
+  `--sort total|vram|ram|disk|name`. The first option of each flag is its
+  default: color on, header/footer/source off, sort total. `--sort` orders the
+  table's rows - roots and their children - by that column, largest first; a
+  dash cell sinks below every figure; the default prints the order the table
+  has always printed. A bad flag, a flag without its value, a missing file, or
+  an unlocatable model exits non-zero naming what was missing.
 - Tests: `python3 test_memory_budget.py` → one labelled line per test (`OK`,
   `SKIP (why)`, `FAIL`), then `OK  (N tests)` — `OK  (N tests, k skipped)` when
   the logs directory is missing, each skip naming the path it looked at (a
@@ -291,8 +299,9 @@ sized for the worst case.
   matches while its input moved passes and says `(log input moved)`. The
   pre-commit hook additionally runs mypy and basedpyright (`pyproject.toml`), so
   a commit is clean only when all three linters pass.
-- A claim from this table is quoted as **row + its Source cell**; a claim about a
-  log's own figures is quoted from a render, not from the log.
+- A claim from this table is quoted as **row + its Source cell** — the Source
+  column prints with `--source on`; a claim about a log's own figures is quoted
+  from a render, not from the log.
 
 ## Docs by pointer
 
