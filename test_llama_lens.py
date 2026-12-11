@@ -2689,7 +2689,8 @@ def test_sort_ram_orders_root_rows():
 def test_sort_disk_sinks_dash_rows():
     """A dash cell sinks below every figure: the KV row states no placement,
     so a disk sort prints TENSORS's 0.25 GiB first and the KV row last -
-    though the default order, by Total, prints the KV row (1.00 GiB) first.
+    though the default VRAM order prints the KV row (1.00 GiB) first too:
+    neither row states VRAM, so the exact-total tie-break decides.
     TOTAL stays the last row of the frame."""
     f = base_facts()
     f["categories"] = {"Embeddings": {"count": 1, "total_bytes": 536870912,
@@ -2707,22 +2708,21 @@ def test_sort_disk_sinks_dash_rows():
     assert disk[-1].name == "TOTAL"
 
 
-def test_default_sort_is_the_total_order():
-    """Without the flag the frame prints in the order it has always printed:
-    the root rows by Total, largest first - and `--sort total` is that
-    same order, so the default frame is unchanged."""
+def test_default_sort_is_the_vram_order():
+    """Without the flag the frame prints in VRAM order: the root rows by
+    their VRAM cell, largest first - and `--sort vram` is that same order."""
     f = _sort_facts("device")
     default, _ = ll.build_rows(f)
-    explicit, _ = ll.build_rows(f, "total")
+    explicit, _ = ll.build_rows(f, "vram")
     assert [r.name for r in default] == [r.name for r in explicit]
-    assert [r.name for r in default] == ["TENSORS", "  Embeddings",
-                                         "  Attention", "KV CACHE", "TOTAL"]
+    assert [r.name for r in default] == ["KV CACHE", "TENSORS", "  Attention",
+                                         "  Embeddings", "TOTAL"]
 
 
 def test_default_sort_ranks_children_too():
-    """The default Total sort ranks the children under their parents, not just
+    """The default VRAM sort ranks the children under their parents, not just
     the roots: RUNTIME's children are built Nextn (0.06 GiB) before SSM
-    (0.25 GiB), and the Total sort prints SSM above Nextn."""
+    (0.25 GiB), and the VRAM sort prints SSM above Nextn."""
     f = base_facts()
     f["categories"] = {}
     f["tensors"] = {"total": 0, "dev": 0, "host": 0, "disk": 0, "count": 0}
@@ -2736,12 +2736,11 @@ def test_default_sort_ranks_children_too():
 
 def test_sort_total_tie_break_keeps_the_exact_order():
     """Two root rows whose totals round to the same cell but differ exactly
-    print in exact-total order. Both Total cells print "0.50", but the KV
-    row's exact figure (0.500390625 GiB) is above TENSORS's (0.50 GiB), so
-    the tie-break - the exact total - puts the KV row first. This is the case
-    where the default frame must still match the order it has always printed:
-    without the exact tie-break the two alike cells would fall back to build
-    order and could invert."""
+    print in exact-total order under the total sort. Both Total cells print
+    "0.50", but the KV row's exact figure (0.500390625 GiB) is above
+    TENSORS's (0.50 GiB), so the tie-break - the exact total - puts the KV
+    row first; without it the two alike cells would fall back to build order
+    and could invert."""
     f = base_facts()
     f["categories"] = {"Embeddings": {"count": 1, "total_bytes": 536870912,
                                       "device_bytes": 0, "host_bytes": 0,
@@ -2750,7 +2749,7 @@ def test_sort_total_tie_break_keeps_the_exact_order():
                     "count": 1}          # 0.50 GiB exactly
     f["kv_mib"] = 512.4                  # 0.500390625 GiB, rounds to "0.50"
     f["kv_place"] = None
-    all_rows, _roots = ll.build_rows(f)
+    all_rows, _roots = ll.build_rows(f, "total")
     assert row_named(all_rows, "KV CACHE").total == "0.50"
     assert row_named(all_rows, "TENSORS").total == "0.50"
     assert _root_names(all_rows) == ["KV CACHE", "TENSORS"]
@@ -2799,7 +2798,8 @@ def test_sort_flag_reorders_the_cli_frame():
     """--sort reaches the printed table: the KV row - device-placed by
     its per-layer `dev = ` record, 0.39 GiB VRAM under a 0.39 GiB Total -
     prints above TENSORS (0.25 GiB VRAM under a 0.50 GiB Total) once VRAM
-    sorts, where the default Total order prints TENSORS first."""
+    sorts, which is the default frame's order; `--sort total` restores the
+    historical TENSORS-first order."""
     shard = make_gguf(tmp("sortcli.gguf"), [
         ("token_embd.weight", (8192, 32768), I8, 0),      # input layer: unplaced
         ("blk.0.ffn_down.weight", (8192, 32768), I8, 0),  # layer 0: CUDA0
@@ -2820,10 +2820,15 @@ def test_sort_flag_reorders_the_cli_frame():
         rows = table_cells(out)
         return [n for n in rows if rows[n]["is_root"] and n != "TOTAL"]
 
-    assert root_order([log, shard]) == ["TENSORS", "KV CACHE"]
+    # the default frame sorts by VRAM: KV CACHE's 0.39 GiB above TENSORS's
+    # 0.25 GiB
+    assert root_order([log, shard]) == ["KV CACHE", "TENSORS"]
+    # `total` is the order the table has always printed: TENSORS's 0.50 GiB
+    # Total above KV CACHE's 0.39 GiB
+    assert root_order(["--sort", "total", log, shard]) == ["TENSORS", "KV CACHE"]
     assert root_order(["--sort", "vram", log, shard]) == ["KV CACHE", "TENSORS"]
     # `name` reaches the printed frame too: alphabetical, KV CACHE (K) above
-    # TENSORS (T), where the default Total order prints TENSORS first.
+    # TENSORS (T), the same order the VRAM default prints.
     assert root_order(["--sort", "name", log, shard]) == ["KV CACHE", "TENSORS"]
 
 

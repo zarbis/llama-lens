@@ -280,11 +280,12 @@ sized for the worst case.
   positional and **required**; shards, if any, follow it; flags `-h`/`--help`,
   `--color on|off`, `--header on|off`, `--footer on|off`, `--source on|off`,
   `--sort total|vram|ram|disk|name`. The first option of each flag is its
-  default: color on, header/footer/source off, sort total. `--sort` orders the
+  default: color on, header/footer/source off, sort vram. `--sort` orders the
   table's rows - roots and their children - by that column, largest first; a
-  dash cell sinks below every figure; the default prints the order the table
-  has always printed. A bad flag, a flag without its value, a missing file, or
-  an unlocatable model exits non-zero naming what was missing.
+  dash cell sinks below every figure; the default ranks by the VRAM column,
+  and `--sort total` prints the order the table has always printed. A bad
+  flag, a flag without its value, a missing file, or an unlocatable model
+  exits non-zero naming what was missing.
 - Tests: `python3 test_llama_lens.py` → one labelled line per test (`OK`,
   `SKIP (why)`, `FAIL`), then `OK  (N tests)` — `OK  (N tests, k skipped)` when
   the logs directory is missing, each skip naming the path it looked at (a

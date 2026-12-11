@@ -55,7 +55,7 @@ Straight from the internet, no clone:
 - the model file can be overridden as a second argument (useful when
   container/host paths differ)
 - `--sort total|vram|ram|disk|name` orders the table's rows by that column,
-  largest first; a dash cell sinks below every figure (default: total)
+  largest first; a dash cell sinks below every figure (default: vram)
 - `--color`, `--header`, `--footer`, `--source` take `on|off`; the first option
   of each is the default — color on, header/footer/source off
 

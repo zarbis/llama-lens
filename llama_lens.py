@@ -29,12 +29,12 @@ Usage:
     log's local paths (expanded to their split siblings). A bad flag, a missing
     file, or an unlocatable model exits non-zero. The first option of every
     flag is its default: --color on, --header off, --footer off, --source off,
-    --sort total. --sort orders the table's rows - the roots and the children
+    --sort vram. --sort orders the table's rows - the roots and the children
     under them - by its column, largest first; a dash cell sinks below every
-    figure. The default (total) ranks both, keeping the root order the table
-    has always printed. `name` orders the rows alphabetically instead: two
-    configs' frames then print in the same order, so a diff lights up only the
-    changed cells.
+    figure. The default (vram) ranks both by the VRAM column; `--sort total`
+    keeps the root order the table has always printed. `name` orders the rows
+    alphabetically instead: two configs' frames then print in the same order,
+    so a diff lights up only the changed cells.
 """
 import argparse
 import json
@@ -1588,7 +1588,7 @@ def die(msg: str) -> int:
 def parse_args(argv: list) -> "argparse.Namespace":
     """CLI: --color, --header, --footer, --source (each on|off), --sort,
     then the positionals (log, shards). The first option of every flag is
-    its default: color on, header/footer/source off, sort total."""
+    its default: color on, header/footer/source off, sort vram."""
     parser = argparse.ArgumentParser(
         description="Read a llama.cpp verbose log and the model's GGUF "
                     "shards; print a per-category memory budget table.")
@@ -1605,11 +1605,11 @@ def parse_args(argv: list) -> "argparse.Namespace":
                              "(default: off)")
     parser.add_argument("--sort",
                         choices=("total", "vram", "ram", "disk", "name"),
-                        default="total",
+                        default="vram",
                         help="sort the table's rows - roots and their children - "
                              "by this column, largest first; a dash cell sinks "
                              "below every figure; `name` orders them alphabetically, "
-                             "stable across configs (default: total)")
+                             "stable across configs (default: vram)")
     parser.add_argument("log", nargs="?",
                         help="path to the llama.cpp verbose log (required)")
     parser.add_argument("shards", nargs="*",
@@ -2925,14 +2925,15 @@ def _sort_blocks(blocks: list, sort: str) -> None:
     blocks.sort(key=lambda b: (rank(b[1][0].cell(idx)), b[0]), reverse=True)
 
 
-def build_rows(facts: Facts, sort: str = "total"):
+def build_rows(facts: Facts, sort: str = "vram"):
     """Build the table's rows as Row objects, without rendering to text.
 
     Returns (all_rows, root_rows): every row of the table (including the
     TOTAL row) and the root rows (one per block). `sort` orders the
     table's rows - the roots and the children under them - by its column,
-    largest first; the default keeps the root order the table has always
-    printed, and `name` orders them alphabetically. A test reads a Row's
+    largest first; the default (vram) ranks by the VRAM column, `total`
+    keeps the root order the table has always printed, and `name` orders
+    them alphabetically. A test reads a Row's
     fields directly - name,
     count, total, vram, ram, disk, source, max_cols - without parsing the
     rendered text; build_table is the render step, and it is unchanged.
@@ -2958,15 +2959,16 @@ def build_rows(facts: Facts, sort: str = "total"):
 
 
 def build_table(facts: Facts, color: bool = True, footer: bool = False,
-                show_source: bool = False, sort: str = "total") -> str:
+                show_source: bool = False, sort: str = "vram") -> str:
     """Render the budget table from the gathered facts, and return its text.
 
     The facts are the parsed + computed figures the table reads: the TENSORS
     categories and their sums, the KV / recurrent / MoE / projector / draft
     rows, the fit and scratch figures, and the chosen pass + whole log.
     `sort` orders the table's rows - roots and their children - by its
-    column, largest first; the default keeps the root order the table has
-    always printed, and `name` orders them alphabetically. The printed table
+    column, largest first; the default (vram) ranks by the VRAM column,
+    `total` keeps the root order the table has always printed, and `name`
+    orders them alphabetically. The printed table
     - header line, rows, TOTAL, and (with footer) the footnote - is
     returned as a string; this function prints nothing, so a test can feed a
     facts dict and check the rows without a log, a GGUF, or a full render.
