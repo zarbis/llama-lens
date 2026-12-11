@@ -1,5 +1,5 @@
 [project]
-name = "memory-budget"
+name = "llama-lens"
 requires-python = ">=3.13"
 
 [dependency-groups]
@@ -46,11 +46,11 @@ warn_no_return = false
 check_untyped_defs = false
 
 [[tool.mypy.overrides]]
-module = "test_memory_budget"
+module = "test_llama_lens"
 ignore_errors = true
 
 [tool.coverage.run]
-source = ["memory_budget.py"]
+source = ["llama_lens.py"]
 branch = true
 
 [tool.coverage.report]
@@ -58,8 +58,8 @@ show_missing = true
 precision = 1
 
 [tool.mutmut]
-backup_dir = "/tmp/memory-budget/mutmut"
-tests_command = "python3 test_memory_budget.py"
+backup_dir = "/tmp/llama-lens/mutmut"
+tests_command = "python3 test_llama_lens.py"
 
 [tool.basedpyright]
 pythonVersion = "3.13"

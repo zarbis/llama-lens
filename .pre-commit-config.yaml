@@ -21,7 +21,7 @@ repos:
         pass_filenames: false
       - id: tests
         name: test suite
-        entry: python3 test_memory_budget.py
+        entry: python3 test_llama_lens.py
         language: system
         types: [python]
         pass_filenames: false

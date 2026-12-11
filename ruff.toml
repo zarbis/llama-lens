@@ -13,7 +13,7 @@
 # `l` is how a line is named inside the comprehensions (E741), and the
 # small one-line lambdas are the helper style (E731).
 #
-# The four GGUF reader names are inlined at the top of memory_budget.py,
+# The four GGUF reader names are inlined at the top of llama_lens.py,
 # so they are always defined and no noqa comments are needed.
 
 target-version = "py313"

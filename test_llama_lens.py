@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-test_memory_budget.py - offline unit tests for memory_budget.py.
+test_llama_lens.py - offline unit tests for llama_lens.py.
 
 No network, no GPU, no root: every source is a temp file the test writes.
 Plain asserts, a __main__ that prints one labelled line per test, then OK.
@@ -10,7 +10,7 @@ resolution. The logs this tool reads belong to wherever the llama-server
 runs; the scan-boundary equivalence test reads the logs directory, and SKIPs
 with the path it looked at when it is gone.
 
-Run:  python3 test_memory_budget.py
+Run:  python3 test_llama_lens.py
 """
 
 import ast
@@ -36,17 +36,17 @@ LOGS_DIR = os.path.join(os.environ.get("MONITOR_DIR") or HERE, "logs")
 sys.dont_write_bytecode = True
 import importlib.util  # noqa: E402 (must follow the dont_write_bytecode assignment)
 
-import memory_budget as gr  # noqa: E402 (must follow the dont_write_bytecode assignment)
+import llama_lens as gr  # noqa: E402 (must follow the dont_write_bytecode assignment)
 
-_mb_spec = importlib.util.spec_from_file_location(
-    "mb", os.path.join(HERE, "memory_budget.py"))
-assert _mb_spec is not None
-assert _mb_spec.loader is not None
-mb = importlib.util.module_from_spec(_mb_spec)
-_mb_spec.loader.exec_module(mb)
+_ll_spec = importlib.util.spec_from_file_location(
+    "ll", os.path.join(HERE, "llama_lens.py"))
+assert _ll_spec is not None
+assert _ll_spec.loader is not None
+ll = importlib.util.module_from_spec(_ll_spec)
+_ll_spec.loader.exec_module(ll)
 
 
-WORK = tempfile.TemporaryDirectory(prefix="memory-budget-tests-")
+WORK = tempfile.TemporaryDirectory(prefix="llama-lens-tests-")
 
 I8 = 24  # one byte per element, so a shape says its byte count exactly
 
@@ -107,7 +107,7 @@ def make_gguf(path, tensors=(), fields=()):
 
 
 def run_budget(log_path, shard_paths, flags=()):
-    """Run memory_budget.py's main(), capturing stdout. `flags` are CLI flags
+    """Run llama_lens.py's main(), capturing stdout. `flags` are CLI flags
     prepended to the positionals, for a test whose frame needs a part the
     defaults suppress (the header block, the footnote, the Source column)."""
     out, _err, _code = run_cli(*flags, *([log_path] + list(shard_paths)))
@@ -119,9 +119,9 @@ def run_cli(*args):
     buf_out, buf_err = io.StringIO(), io.StringIO()
     old = (sys.stdout, sys.stderr, list(sys.argv))
     try:
-        sys.argv = ["memory_budget.py"] + list(args)
+        sys.argv = ["llama_lens.py"] + list(args)
         sys.stdout, sys.stderr = buf_out, buf_err
-        code = mb.main()
+        code = ll.main()
     except SystemExit as e:
         code = e.code if e.code is not None else 0
     finally:
@@ -193,13 +193,13 @@ def rows_for(log_path, shard_paths):
     of re-parsing the printed table. The render step keeps its own tests, and
     main()'s CLI keeps its.
     """
-    L = mb.scan_log(log_path)
-    resolved = mb.resolve_ggufs(L, list(shard_paths))
+    L = ll.scan_log(log_path)
+    resolved = ll.resolve_ggufs(L, list(shard_paths))
     assert resolved.model, "no model GGUF located for %s" % log_path
-    headers = mb.read_headers(resolved)
+    headers = ll.read_headers(resolved)
     assert not headers.err, headers.err
-    facts = mb.gather_facts(L, resolved, headers)
-    return mb.build_rows(facts)
+    facts = ll.gather_facts(L, resolved, headers)
+    return ll.build_rows(facts)
 
 
 def row_named(all_rows, name):
@@ -276,17 +276,17 @@ def test_cublas_row_iff_log_cc():
     facts = base_facts()
     facts["cc"] = None
     facts["cublas_bytes"] = 0
-    all_rows, root_rows = mb.build_rows(facts)
+    all_rows, root_rows = ll.build_rows(facts)
     assert not any("RUNTIME" in r.name for r in all_rows), facts
     assert not any("cuBLAS" in r.name for r in all_rows), facts
-    out = mb.build_table(facts, color=False, footer=True)
+    out = ll.build_table(facts, color=False, footer=True)
     assert "(llama.cpp code)" not in out, out  # and no llama.cpp-code footnote item
 
     # cc 12.0 in the log: the workspaces row, on its own, at 8 x 32 MiB
     facts = base_facts()
     facts["cc"] = 12.0
     facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)  # 256 MiB
-    all_rows, root_rows = mb.build_rows(facts)
+    all_rows, root_rows = ll.build_rows(facts)
     cublas = next(r for r in root_rows if "cuBLAS" in r.name)
     assert cublas in root_rows, cublas
     assert not any("RUNTIME" in r.name for r in all_rows), facts
@@ -303,7 +303,7 @@ def test_cublas_row_iff_log_cc():
     facts = base_facts()
     facts["cc"] = 8.0
     facts["cublas_bytes"] = int(8 * 4 * 1024 * 1024)  # 32 MiB
-    all_rows, root_rows = mb.build_rows(facts)
+    all_rows, root_rows = ll.build_rows(facts)
     cublas = next(r for r in root_rows if "cuBLAS" in r.name)
     assert _num(cublas.total) == 0.03, cublas
     assert 2 in cublas.max_cols, cublas
@@ -315,7 +315,7 @@ def test_ssm_scratch_row():
     facts["ssm_bytes"] = 1_000_000_000  # ~972 MiB, one pool per layer x 64 layers
     facts["cc"] = 12.0
     facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)
-    all_rows, root_rows = mb.build_rows(facts)
+    all_rows, root_rows = ll.build_rows(facts)
     ssm = next(r for r in all_rows if r.name.strip() == "SSM Scratch")
     assert 900 < _num(ssm.total) * 1024 < 1100, ssm  # ~972 MiB  # type: ignore[operator]
     # two scratch items and no fit record: the parent prints over them, naming
@@ -351,7 +351,7 @@ def test_the_runtime_parent_sums_children_that_read_different_records():
     facts["ssm_bytes"] = 0
     facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)  # 256 MiB
     facts["cc"] = 12.0
-    all_rows, root_rows = mb.build_rows(facts)
+    all_rows, root_rows = ll.build_rows(facts)
     parent = next(r for r in root_rows if r.name == "RUNTIME")
     fit = next(r for r in all_rows if r.name.strip() == "Compute Buffer")
     assert parent in root_rows and fit not in root_rows
@@ -547,7 +547,7 @@ def test_total_is_sum_of_roots():
     facts = base_facts()
     facts["cc"] = 12.0
     facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)
-    all_rows, root_rows = mb.build_rows(facts)
+    all_rows, root_rows = ll.build_rows(facts)
     total_row = next(r for r in all_rows if r.name == "TOTAL")
     roots = [r for r in root_rows if r.name != "TOTAL"]
     total = _num(total_row.total)
@@ -573,7 +573,7 @@ def test_the_max_mark_reaches_only_cells_that_include_a_max():
     facts["ssm_bytes"] = 0
     facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)
     facts["cc"] = 12.0
-    all_rows, root_rows = mb.build_rows(facts)
+    all_rows, root_rows = ll.build_rows(facts)
     cublas = next(r for r in all_rows if r.name.strip() == "cuBLAS Workspaces")
     assert 2 in cublas.max_cols, cublas
     for name in ("Compute Buffer", "TENSORS"):
@@ -585,7 +585,7 @@ def test_the_max_mark_reaches_only_cells_that_include_a_max():
     assert 4 not in parent.max_cols, parent
     assert 2 in total.max_cols and 3 in total.max_cols, total
     assert 4 not in total.max_cols, total
-    out = mb.build_table(facts, color=False, footer=True)
+    out = ll.build_table(facts, color=False, footer=True)
     lines = out.splitlines()
     head = lines[:next(i for i, ln in enumerate(lines) if ln.startswith("Category"))]
     assert not any("<=" in ln for ln in head), "\n".join(head)
@@ -604,16 +604,16 @@ def test_a_dash_marks_no_column_and_carries_nothing_up():
     because no log's records reach the combination: each derived scratch row
     fills every column it marks, so the guard has no frame to be caught in.
     """
-    both_max = mb.Row("RUNTIME", "1", "1.00", "1.00", "-", "-", "log",
+    both_max = ll.Row("RUNTIME", "1", "1.00", "1.00", "-", "-", "log",
                       (2, 3, 4, 5))
-    assert mb._mark_cols([both_max]) == (2, 3), both_max  # RAM, DISK are dashes
-    assert not mb._mark_cols([mb.Row("RUNTIME", "1", "-", "-", "-", "-",
+    assert ll._mark_cols([both_max]) == (2, 3), both_max  # RAM, DISK are dashes
+    assert not ll._mark_cols([ll.Row("RUNTIME", "1", "-", "-", "-", "-",
                                      "log", (2, 3))]), "all its marks are dashes"
     # a row that marks only dashes adds nothing to what the other rows mark
-    assert mb._mark_cols([both_max, mb.Row("KV CACHE", "1", "-", "-", "-",
+    assert ll._mark_cols([both_max, ll.Row("KV CACHE", "1", "-", "-", "-",
                                            "-", "log", (4,))]) == (2, 3)
     # and the print step never sits the mark on the dash it did not measure
-    line = mb._print_row(both_max, 20, None)
+    line = ll._print_row(both_max, 20, None)
     assert "<=-" not in line and "<=" in line, line
 
 
@@ -622,7 +622,7 @@ def test_column_width_fits_longest_name():
     facts = base_facts()
     facts["cc"] = 12.0
     facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)
-    out = mb.build_table(facts, color=False)
+    out = ll.build_table(facts, color=False)
     lines = out.splitlines()
     sep = next(ln for ln in lines if ln.startswith("-"))
     col_w = len(sep.split()[0])
@@ -649,8 +649,8 @@ def test_source_off_suppresses_the_source_column():
     facts["cc"] = 12.0
     facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)
     kw = dict(color=False, footer=False)
-    plain = mb.build_table(facts, show_source=True, **kw)
-    nosrc = mb.build_table(facts, **kw)
+    plain = ll.build_table(facts, show_source=True, **kw)
+    nosrc = ll.build_table(facts, **kw)
     header = lambda text: next(l for l in text.splitlines()
                                if l.startswith("Category"))
     assert "Source" in header(plain), plain
@@ -685,7 +685,7 @@ def test_placement_only_where_the_log_names_a_tensor():
     }
     facts["tensors"] = {"total": int(0.875 * 1024**3), "dev": 0,
                        "host": int(0.75 * 1024**3), "disk": 0, "count": 3}
-    all_rows, _roots = mb.build_rows(facts)
+    all_rows, _roots = ll.build_rows(facts)
     experts = row_named(all_rows, "Experts")
     assert _num(experts.ram) == 0.50, experts
     assert _num(experts.vram) is None, experts
@@ -710,7 +710,7 @@ def test_lazy_read_lands_in_disk_column():
     }
     facts["tensors"] = {"total": int(1.00 * 1024**3), "dev": 0, "host": 0,
                        "disk": int(1.00 * 1024**3), "count": 1}
-    all_rows, _roots = mb.build_rows(facts)
+    all_rows, _roots = ll.build_rows(facts)
     emb = row_named(all_rows, "Embeddings")
     assert _num(emb.disk) == 1.00, emb
     assert _num(emb.vram) is None, emb
@@ -744,7 +744,7 @@ def test_layer_records_place_a_blocks_tensors():
     }
     facts["tensors"] = {"total": int(1.125 * 1024**3), "dev": int(0.50 * 1024**3),
                        "host": int(0.625 * 1024**3), "disk": 0, "count": 4}
-    all_rows, _roots = mb.build_rows(facts)
+    all_rows, _roots = ll.build_rows(facts)
     assert _num(row_named(all_rows, "Attention").vram) == 0.25
     assert _num(row_named(all_rows, "Dense FFN").vram) == 0.25
     mtp = row_named(all_rows, "MTP")
@@ -786,7 +786,7 @@ def test_output_layer_record_places_output_weights():
     }
     facts["tensors"] = {"total": int(1.50 * 1024**3), "dev": int(0.75 * 1024**3),
                        "host": 0, "disk": 0, "count": 5}
-    all_rows, _roots = mb.build_rows(facts)
+    all_rows, _roots = ll.build_rows(facts)
     out = row_named(all_rows, "Output")
     assert _num(out.vram) == 0.75, ("all three output names take the layer"
                                      " 1 record", out)
@@ -841,7 +841,7 @@ def test_a_second_run_reopens_the_scan():
         'load_tensors: layer   0 assigned to device CPU, is_swa = 0',
         MODEL_LOADED,
     ], levels=["info", "debug", "info", "debug", "info", "debug", "info"])
-    sel = mb.scan_log(log)
+    sel = ll.scan_log(log)
     assert (sel["chosen_pass"], sel["pass_total"]) == (2, 2), ("the scan stopped before run 2", sel)
     all_rows, _roots = rows_for(log, [shard])
     att = row_named(all_rows, "Attention")
@@ -870,7 +870,7 @@ def test_fit_record_after_the_marker_is_not_read():
                                 {"kind": "device", "name": "CUDA0",
                                  "total": 1000.0, "free": 500.0,
                                  "compute": 999.0}]}}) + "\n")
-    L = mb.scan_log(log)
+    L = ll.scan_log(log)
     rows = (L["log_facts"]["fit"] or {}).get("rows", [])
     dev = next((r for r in rows if r.get("kind") == "device"), None)
     assert dev is not None, "the load phase's fit record was skipped"
@@ -889,10 +889,10 @@ def test_the_bare_words_are_not_a_marker():
         'slot launch_slot_: {"type": "fit_memory_breakdown", "rows": []}',
         'srv  update_slots: the prompt said "load_tensors: loading model tensors"',
     ])
-    b = mb.scan_boundary(log)
+    b = ll.scan_boundary(log)
     assert b is not None and b < os.path.getsize(log), \
         ("a quoted marker extended the region", b, os.path.getsize(log))
-    assert (mb.scan_log(log)["log_facts"]["fit"] is None), "the quote parsed as a record"
+    assert (ll.scan_log(log)["log_facts"]["fit"] is None), "the quote parsed as a record"
 
 
 def test_classify_categories():
@@ -926,7 +926,7 @@ def test_classify_categories():
              ("blk.64.nextn.enorm.weight", "MTP"),
              ("something.unexpected", "Other")]
     for name, want in cases:
-        assert mb.classify(name) == want, (name, mb.classify(name), want)
+        assert ll.classify(name) == want, (name, ll.classify(name), want)
 
 
 def test_two_model_ggufs_stay_separate_models():
@@ -1138,7 +1138,7 @@ def test_last_complete_pass():
         MODEL_LOADED,
     ])
     out = run_budget(log, [shard])
-    sel = mb.scan_log(log)
+    sel = ll.scan_log(log)
     assert (sel["chosen_pass"], sel["pass_total"]) == (2, 2), out  # the trial is not read
     assert "9999" not in out, out
     assert "KV CACHE" in out, out
@@ -1351,7 +1351,7 @@ def test_quoted_patterns_in_noise_are_not_parsed():
     out = run_budget(log, [shard])
     assert "8888" not in out and "Fake Model" not in out and "/EVIL/" not in out, out
     # the megabyte of quoted text quotes the pass-open line without being one
-    assert mb.scan_log(log)["pass_total"] == 1, out
+    assert ll.scan_log(log)["pass_total"] == 1, out
 
 
 def test_dashes_not_zeros():
@@ -1362,7 +1362,7 @@ def test_dashes_not_zeros():
                         "size": 100.0, "v_mib": 0.0, "seqs": "1/1", "cells": 100000}]
     facts["kv_mib"] = 100.0
     facts["kv_place"] = None
-    all_rows, _roots = mb.build_rows(facts)
+    all_rows, _roots = ll.build_rows(facts)
     names = {r.name.strip() for r in all_rows}
     assert "MoE CACHE" not in names, sorted(names)  # the log never printed a MoE cache line
     assert row_named(all_rows, "KV CACHE").vram == "-"
@@ -1501,7 +1501,7 @@ def test_rows_with_sub_rows_state_no_source():
                          "size": 50.0, "v_mib": 0.0, "seqs": "1/1", "cells": 100000}]
     facts["kv_mib"] = 150.0
     facts["kv_place"] = None
-    all_rows, root_rows = mb.build_rows(facts)
+    all_rows, root_rows = ll.build_rows(facts)
     assert row_named(all_rows, "KV CACHE").source == ""
     assert row_named(all_rows, "TENSORS").source == ""
     # the instances' own Source cells, which the root row no longer restates
@@ -1537,7 +1537,7 @@ def test_row_titles_spell_their_level():
     def offenders(name, is_root):
         bad = []
         for part in parts(name):
-            if part in mb.MIXED_ACRONYMS:
+            if part in ll.MIXED_ACRONYMS:
                 continue  # a mixed-case acronym carries its own spelling
             if part.isupper():
                 continue  # an all-caps acronym: `SSM`, `PLE`, `KV`, `RS`, `2ND`
@@ -1561,7 +1561,7 @@ def test_row_titles_spell_their_level():
     facts = base_facts()
     facts["cc"] = 12.0
     facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)
-    all_rows, root_rows = mb.build_rows(facts)
+    all_rows, root_rows = ll.build_rows(facts)
     assert any(r.name == "cuBLAS WORKSPACES" for r in root_rows)
     check_rows(all_rows, root_rows, "a runtime block folded to the workspaces row")
     facts = base_facts()
@@ -1570,7 +1570,7 @@ def test_row_titles_spell_their_level():
     facts["ssm_bytes"] = 0
     facts["cublas_bytes"] = 0
     facts["cc"] = None
-    all_rows, root_rows = mb.build_rows(facts)
+    all_rows, root_rows = ll.build_rows(facts)
     assert any(r.name == "COMPUTE BUFFER" for r in root_rows)
     check_rows(all_rows, root_rows, "a runtime block folded to the fit row")
     logs_dir, names = available_logs()
@@ -1592,9 +1592,9 @@ def test_row_titles_spell_their_level():
         raise Skip("no log in %s rendered a frame to walk (%s)" % (logs_dir, names))
 
     # and the re-spelling the fold uses keeps the acronym exemption
-    assert mb.as_root("Compute Buffer") == "COMPUTE BUFFER"
-    assert mb.as_root("MoE CACHE") == "MoE CACHE"
-    assert mb.as_root("RS Buffer (CUDA0)") == "RS BUFFER (CUDA0)"
+    assert ll.as_root("Compute Buffer") == "COMPUTE BUFFER"
+    assert ll.as_root("MoE CACHE") == "MoE CACHE"
+    assert ll.as_root("RS Buffer (CUDA0)") == "RS BUFFER (CUDA0)"
 
 
 def test_no_header_line_restates_the_table():
@@ -1686,10 +1686,10 @@ def test_the_footnote_explains_only_the_llama_cpp_source_rows_it_prints():
     entry a placement the pass's records only reach through that step.
     """
     facts = base_facts()
-    all_rows, root_rows = mb.build_rows(facts)
+    all_rows, root_rows = ll.build_rows(facts)
     assert not any("RUNTIME" in r.name for r in all_rows)
     assert not any("cuBLAS" in r.name for r in all_rows)
-    out = mb.build_table(facts, color=False, footer=True)
+    out = ll.build_table(facts, color=False, footer=True)
     assert "(llama.cpp code)" not in out, out  # no llama.cpp code row, so no item
     assert not any("state_size" in ln for ln in out.splitlines()), out
 
@@ -1697,9 +1697,9 @@ def test_the_footnote_explains_only_the_llama_cpp_source_rows_it_prints():
     facts = base_facts()
     facts["cc"] = 90.0
     facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)
-    all_rows, root_rows = mb.build_rows(facts)
+    all_rows, root_rows = ll.build_rows(facts)
     assert any(r.name == "cuBLAS WORKSPACES" for r in root_rows)
-    out2 = mb.build_table(facts, color=False, footer=True)
+    out2 = ll.build_table(facts, color=False, footer=True)
     lines = out2.splitlines()
     idx = next(i for i, ln in enumerate(lines)
                if ln.startswith(" - cuBLAS WORKSPACES (llama.cpp code): "))
@@ -1729,7 +1729,7 @@ def test_the_footnote_lists_only_what_this_frame_prints():
     facts["cc"] = None
     facts["cublas_bytes"] = 0
     facts["ssm_bytes"] = 0
-    out = mb.build_table(facts, color=False, footer=True)
+    out = ll.build_table(facts, color=False, footer=True)
     items = [ln for ln in out.splitlines() if ln.startswith(" - ")]
     assert not items, out  # no marks, no derived rows: the list is empty
 
@@ -1738,8 +1738,8 @@ def test_the_footnote_lists_only_what_this_frame_prints():
     facts["ssm_bytes"] = 1_000_000_000
     facts["cc"] = 12.0
     facts["cublas_bytes"] = int(8 * 32 * 1024 * 1024)
-    all_rows, _root_rows = mb.build_rows(facts)
-    out2 = mb.build_table(facts, color=False, footer=True)
+    all_rows, _root_rows = ll.build_rows(facts)
+    out2 = ll.build_table(facts, color=False, footer=True)
     items2 = [ln for ln in out2.splitlines()
               if ln.startswith(" - ")]
 
@@ -1770,11 +1770,11 @@ def test_the_other_row_names_its_unclassified_tensors():
     }
     facts["tensors"] = {"total": int(1.00 * 1024**3) + int(0.012 * 1024**3),
                        "dev": 0, "host": 0, "disk": 0, "count": 2}
-    all_rows, _roots = mb.build_rows(facts)
+    all_rows, _roots = ll.build_rows(facts)
     other = row_named(all_rows, "Other")
     assert other.count == "2", other
     assert other.source == "GGUF + log", other
-    out = mb.build_table(facts, color=False)
+    out = ll.build_table(facts, color=False)
     assert not any("WARNING" in ln for ln in out.splitlines()), out
 
 
@@ -1818,7 +1818,7 @@ def test_read_only_contract():
     forbidden_names = {"O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND",
                        "PROT_WRITE", "MAP_WRITE", "ACCESS_WRITE", "ACCESS_DEFAULT"}
 
-    src_name = "memory_budget.py"
+    src_name = "llama_lens.py"
     src_text = open(os.path.join(HERE, src_name), "rb").read().decode()
     problems = []
     for node in ast.walk(ast.parse(src_text)):
@@ -1881,7 +1881,7 @@ def test_plain_log_parses_the_same_facts():
         MODEL_LOADED,
     ]
     make_plain_log(log, msgs)
-    L = mb.scan_log(log)
+    L = ll.scan_log(log)
     assert L["log_facts"]["model_loaded"]
     assert L["log_facts"]["load_modes"] == []
     assert L["load_passes"][0]["kv_seq"] is not None
@@ -1903,7 +1903,7 @@ def test_plain_fit_block_is_parsed():
         MODEL_LOADED,
     ]
     make_plain_log(log, lines)
-    L = mb.scan_log(log)
+    L = ll.scan_log(log)
     assert L["log_facts"]["model_loaded"]
     fit = L["log_facts"]["fit"]
     assert fit is not None
@@ -1943,7 +1943,7 @@ def test_plain_fit_block_old_format_is_parsed():
         MODEL_LOADED,
     ]
     make_plain_log(log, lines)
-    L = mb.scan_log(log)
+    L = ll.scan_log(log)
     assert L["log_facts"]["model_loaded"]
     fit = L["log_facts"]["fit"]
     assert fit is not None
@@ -1983,7 +1983,7 @@ def test_a_padded_fit_block_is_parsed():
         MODEL_LOADED,
     ]
     make_plain_log(log, lines)
-    fit = mb.scan_log(log)["log_facts"]["fit"]
+    fit = ll.scan_log(log)["log_facts"]["fit"]
     assert fit is not None, "the padded block parsed as no record"
     assert fit["unparsed_rows"] == 0, fit
     assert len(fit["rows"]) == 2, fit
@@ -2023,7 +2023,7 @@ def test_an_unread_fit_row_prints_a_dash_naming_it():
         MODEL_LOADED,
     ]
     make_plain_log(log, lines)
-    fit = (mb.scan_log(log)["log_facts"]["fit"] or {})
+    fit = (ll.scan_log(log)["log_facts"]["fit"] or {})
     assert fit.get("unparsed_rows") == 1, fit
     assert len(fit.get("rows", [])) == 1, fit
     all_rows, _roots = rows_for(log, [shard])
@@ -2145,7 +2145,7 @@ def test_build_table_from_facts():
         "ssm_bytes": 1_000_000_000, "cublas_bytes": 256_000_000,
         "cc": 12.0,
     }
-    text = mb.build_table(facts, color=False, footer=True)
+    text = ll.build_table(facts, color=False, footer=True)
 
     # The header line
     assert "Category" in text
@@ -2213,7 +2213,7 @@ def test_color_gradient_applies_per_column():
     and child) is coloured; a parent's fraction is the sum of its
     children's, so the percentages add up."""
     f = _color_facts()
-    out = mb.build_table(f, color=True)
+    out = ll.build_table(f, color=True)
     ansi = re.findall(r"\x1b\[[0-9;]*m", out)
     assert ansi, "no ANSI codes in the colored output"
     # The TOTAL row must not be coloured: strip it and check the rest.
@@ -2239,7 +2239,7 @@ def test_color_gradient_applies_per_column():
 def test_color_excludes_total_and_dashes():
     """The TOTAL row and every dash carry no ANSI code at all."""
     f = _color_facts()
-    out = mb.build_table(f, color=True)
+    out = ll.build_table(f, color=True)
     lines = out.splitlines()
     total_idx = next(i for i, ln in enumerate(lines) if ln.startswith("TOTAL"))
     assert "\x1b[" not in lines[total_idx], ("TOTAL row is coloured",
@@ -2258,7 +2258,7 @@ def test_color_excludes_total_and_dashes():
 def test_color_off_strips_ansi():
     """With color=False the output carries no ANSI escape at all."""
     f = _color_facts()
-    out = mb.build_table(f, color=False)
+    out = ll.build_table(f, color=False)
     assert "\x1b[" not in out, ("color=False still carries ANSI",
                                 out[:200])
     # And the numbers are still there, just uncoloured.
@@ -2480,7 +2480,7 @@ def test_every_rows_total_equals_vram_plus_ram_plus_disk():
     facts["lora_tensors"] = {}
     facts["lora_buf"] = [("CUDA0", 304.0)]
     facts["lora_count"] = 512
-    all_rows, _roots = mb.build_rows(facts)
+    all_rows, _roots = ll.build_rows(facts)
     for row in all_rows:
         total = _num(row.total)
         vram = _num(row.vram)
@@ -2659,7 +2659,7 @@ def test_sort_vram_orders_root_rows():
     """--sort vram orders the root rows by their VRAM cell, largest
     first, and ranks the children under them alike: Embeddings states no
     VRAM, so its dash sinks below Attention's 0.25 GiB."""
-    all_rows, _roots = mb.build_rows(_sort_facts("device"), "vram")
+    all_rows, _roots = ll.build_rows(_sort_facts("device"), "vram")
     assert _root_names(all_rows) == ["KV CACHE", "TENSORS"]
     kids = [r.name for r in all_rows if r.name.startswith("  ")]
     # The children rank by VRAM too: Attention's 0.25 GiB above Embeddings's
@@ -2672,7 +2672,7 @@ def test_sort_name_orders_rows_alphabetically():
     above TENSORS (K before T) where the Total order prints TENSORS first,
     and the children rank by name - Attention above Embeddings - with the
     parent itself staying first and TOTAL last."""
-    all_rows, _roots = mb.build_rows(_sort_facts("device"), "name")
+    all_rows, _roots = ll.build_rows(_sort_facts("device"), "name")
     assert _root_names(all_rows) == ["KV CACHE", "TENSORS"]
     kids = [r.name for r in all_rows if r.name.startswith("  ")]
     assert kids == ["  Attention", "  Embeddings"], kids
@@ -2682,7 +2682,7 @@ def test_sort_name_orders_rows_alphabetically():
 def test_sort_ram_orders_root_rows():
     """--sort ram orders the root rows by their RAM cell, largest
     first: the host-placed KV row (0.40 GiB) above TENSORS's 0.25 GiB."""
-    all_rows, _roots = mb.build_rows(_sort_facts("host"), "ram")
+    all_rows, _roots = ll.build_rows(_sort_facts("host"), "ram")
     assert _root_names(all_rows) == ["KV CACHE", "TENSORS"]
 
 
@@ -2699,9 +2699,9 @@ def test_sort_disk_sinks_dash_rows():
                     "disk": 268435456, "count": 1}
     f["kv_mib"] = 1024.0        # 1.00 GiB
     f["kv_place"] = None        # every placement cell a dash
-    default, _ = mb.build_rows(f)
+    default, _ = ll.build_rows(f)
     assert _root_names(default) == ["KV CACHE", "TENSORS"]
-    disk, _ = mb.build_rows(f, "disk")
+    disk, _ = ll.build_rows(f, "disk")
     assert _root_names(disk) == ["TENSORS", "KV CACHE"]
     assert row_named(disk, "KV CACHE").disk == "-"
     assert disk[-1].name == "TOTAL"
@@ -2712,8 +2712,8 @@ def test_default_sort_is_the_total_order():
     the root rows by Total, largest first - and `--sort total` is that
     same order, so the default frame is unchanged."""
     f = _sort_facts("device")
-    default, _ = mb.build_rows(f)
-    explicit, _ = mb.build_rows(f, "total")
+    default, _ = ll.build_rows(f)
+    explicit, _ = ll.build_rows(f, "total")
     assert [r.name for r in default] == [r.name for r in explicit]
     assert [r.name for r in default] == ["TENSORS", "  Embeddings",
                                          "  Attention", "KV CACHE", "TOTAL"]
@@ -2729,7 +2729,7 @@ def test_default_sort_ranks_children_too():
     f["nextn_mib"] = 61.44        # 0.06 GiB
     f["nextn_place"] = "device"
     f["ssm_bytes"] = 268435456    # 0.25 GiB
-    default, _ = mb.build_rows(f)
+    default, _ = ll.build_rows(f)
     kids = [r.name.strip() for r in default if r.name.startswith("  ")]
     assert kids == ["SSM Scratch", "Nextn Buffer (h_nextn)"]
 
@@ -2750,7 +2750,7 @@ def test_sort_total_tie_break_keeps_the_exact_order():
                     "count": 1}          # 0.50 GiB exactly
     f["kv_mib"] = 512.4                  # 0.500390625 GiB, rounds to "0.50"
     f["kv_place"] = None
-    all_rows, _roots = mb.build_rows(f)
+    all_rows, _roots = ll.build_rows(f)
     assert row_named(all_rows, "KV CACHE").total == "0.50"
     assert row_named(all_rows, "TENSORS").total == "0.50"
     assert _root_names(all_rows) == ["KV CACHE", "TENSORS"]
@@ -2773,7 +2773,7 @@ def test_sort_footnote_follows_the_rows():
     f["cc"] = 9.0          # the cuBLAS row raises its item only with a stated cc
 
     def items(sort):
-        out = mb.build_table(f, color=False, footer=True, sort=sort)
+        out = ll.build_table(f, color=False, footer=True, sort=sort)
         return [ln[3:].split(":")[0] for ln in out.splitlines()
                 if ln.startswith(" - ")]
 

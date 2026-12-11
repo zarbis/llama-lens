@@ -11,7 +11,7 @@ __pycache__/
 .coverage
 
 # Golden output (check.py --golden)
-golden_budget/
+golden_lens/
 
 # Logs are not part of this repo
 *.log

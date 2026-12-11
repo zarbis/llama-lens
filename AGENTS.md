@@ -6,15 +6,15 @@ phase costs, category by category. The header block naming what was loaded, the
 Source column, and the footnote are opt-in (`--header on`, `--source on`,
 `--footer on`); the default frame is the bare table. No loop, no `/proc`, no NVML,
 no GPU — only the log is needed, never a running server.
-The GGUF index reader is inlined into `memory_budget.py`, so the checkout stands
+The GGUF index reader is inlined into `llama_lens.py`, so the checkout stands
 on its own.
 
 ## Files
 
 | File | Owns |
 |---|---|
-| `memory_budget.py` | the whole tool: log scan, GGUF header walk, table |
-| `test_memory_budget.py` | offline tests (no network, GPU, root, or gguf-py) |
+| `llama_lens.py` | the whole tool: log scan, GGUF header walk, table |
+| `test_llama_lens.py` | offline tests (no network, GPU, root, or gguf-py) |
 | `check.py` | the one check command: suite, compile, lint, render, goldens |
 | `ruff.toml` | lint rules: the small set the code complies with + house-style ignores |
 | `pyproject.toml` | quality config: ruff, mypy, basedpyright, pytest |
@@ -30,7 +30,7 @@ it picked when that directory holds no `.log`.
 
 ## Read-only contract
 
-`test_read_only_contract` enforces it by walking `memory_budget.py`'s parse tree:
+`test_read_only_contract` enforces it by walking `llama_lens.py`'s parse tree:
 
 - Reads are `open(..., "rb")`, an `mmap.ACCESS_READ` mapping, or a stat only. No
   writes, sockets, started or signalled processes, edited config — a number in
@@ -40,7 +40,7 @@ it picked when that directory holds no `.log`.
   The check reads the tree, not the prose, so a comment about llama.cpp opening
   *its own* log with `fopen(path, "w")` passes.
 - The only writes anywhere are `check.py`'s goldens, into the `--golden DIR` you
-  name. Scratch goes under `/tmp/memory-budget/`, never in this directory — which
+  name. Scratch goes under `/tmp/llama-lens/`, never in this directory — which
   is why `check.py` compiles with `compile(src, path, "exec")` instead of
   `py_compile`, and why it and the tests run with bytecode writing off: an
   imported module would otherwise leave a `__pycache__` beside the very files
@@ -272,11 +272,11 @@ sized for the worst case.
   a render, never from memory.
 - The GGUF reader is inlined: `parse_gguf_header`, `_parse_gguf_buffer`,
   `locate_gguf_split` and the enum constants live at the top of
-  `memory_budget.py`.
+  `llama_lens.py`.
 
 ## Working loop
 
-- Render one log: `python3 memory_budget.py /path/to/verbose.log` — the log is
+- Render one log: `python3 llama_lens.py /path/to/verbose.log` — the log is
   positional and **required**; shards, if any, follow it; flags `-h`/`--help`,
   `--color on|off`, `--header on|off`, `--footer on|off`, `--source on|off`,
   `--sort total|vram|ram|disk|name`. The first option of each flag is its
@@ -285,7 +285,7 @@ sized for the worst case.
   dash cell sinks below every figure; the default prints the order the table
   has always printed. A bad flag, a flag without its value, a missing file, or
   an unlocatable model exits non-zero naming what was missing.
-- Tests: `python3 test_memory_budget.py` → one labelled line per test (`OK`,
+- Tests: `python3 test_llama_lens.py` → one labelled line per test (`OK`,
   `SKIP (why)`, `FAIL`), then `OK  (N tests)` — `OK  (N tests, k skipped)` when
   the logs directory is missing, each skip naming the path it looked at (a
   self-invoking `__main__`, no network). A passing test is never silent, so a
@@ -294,7 +294,7 @@ sized for the worst case.
   compiled from source without writing, ruff over the same modules (`ruff.toml`),
   and every log in the logs directory rendered through the tool (`--logs-dir DIR`
   names another set), each step's note being that render's own input fingerprint.
-  `--golden /tmp/memory-budget/golden` diffs each frame against stored output,
+  `--golden /tmp/llama-lens/golden` diffs each frame against stored output,
   with the `Log:`/`parsed` lines cut from both sides first, so a frame that
   matches while its input moved passes and says `(log input moved)`. The
   pre-commit hook additionally runs mypy and basedpyright (`pyproject.toml`), so
@@ -311,5 +311,5 @@ sized for the worst case.
   split) and its **cross-check table**, which reconciles a frame's placement
   columns against its own `Buffers:` line. Read its nvidia-smi gap section
   before comparing a static figure with a live one.
-- `memory_budget.py`'s module docstring — the accounting rules and the full usage
+- `llama_lens.py`'s module docstring — the accounting rules and the full usage
   text; it changes with the code.

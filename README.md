@@ -17,7 +17,7 @@ estimate.
 Python 3 standard library only — no dependencies, no `gguf-py`, no GPU, no
 server running. A log path is required.
 
-    python3 memory_budget.py /path/to/verbose.log
+    python3 llama_lens.py /path/to/verbose.log
 
 Sharded models: point at any single shard and the tool expands the rest. A
 container-path log needs explicit shard arguments, since the log's paths may not
@@ -25,7 +25,7 @@ resolve on this host.
 
 Straight from the internet, no clone:
 
-    curl -fsSL https://raw.githubusercontent.com/zarbis/llama-lens/main/memory_budget.py \
+    curl -fsSL https://raw.githubusercontent.com/zarbis/llama-lens/main/llama_lens.py \
         | python3 - /path/to/verbose.log
 
 ## What it does

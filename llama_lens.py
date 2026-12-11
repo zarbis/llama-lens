@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-memory_budget.py - one-time static memory budget analysis for a llama.cpp run.
+llama_lens.py - one-time static memory budget analysis for a llama.cpp run.
 
 Reads a llama.cpp verbose log and the model's GGUF shards, classifies tensors
 by name pattern into sub-categories, and prints one budget table of root
@@ -21,7 +21,7 @@ records' sum - above the raw `size =` figure, because the file pads every tensor
 to a 4 KiB page.
 
 Usage:
-    python3 memory_budget.py [--color on|off] [--header on|off] [--footer on|off]
+    python3 llama_lens.py [--color on|off] [--header on|off] [--footer on|off]
                              [--source on|off]
                              [--sort total|vram|ram|disk|name] <log> [<shard> ...]
 

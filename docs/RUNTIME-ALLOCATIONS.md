@@ -35,7 +35,7 @@ context's whole buffer.
 | what it is | per-layer SSM scan buffers: CB, X_dt, C_s, M, B_w | `ssm_scan_ssd_f32_cuda` (`ggml/src/ggml-cuda/ssm-scan.cu`) |
 | size formula | 5 static buffers per layer, 1.05× + 256-byte align, × n_layer | `look_ahead_size` (`ggml-cuda.cu`), `SSM_SSD_CHUNK_SIZE = 256` (`ssm-scan.cu`) |
 | head_dim | `inner_size / head_count` (e.g. 6144/24 = 256), **not** `embedding_length / head_count` | `ssm_scan_ssd_f32_cuda` (`ssm-scan.cu`) |
-| presence check | GGUF header has `ssm.state_size` AND `ssm.group_count` | `memory_budget.py` |
+| presence check | GGUF header has `ssm.state_size` AND `ssm.group_count` | `llama_lens.py` |
 | excluded from the row | the 2 n_tok-dependent buffers (`dt_sp_buf`, `cs_buf`, ~0.2 MiB/layer) — the dynamic remainder | `ssm_scan_ssd_f32_cuda` (`ssm-scan.cu`) |
 
 The figure sizes one pool for the **largest** layer, so a run with smaller layers
@@ -49,7 +49,7 @@ holds less: hence `<=` on its cells.
 |---|---|---|
 | what it is | per-stream cuBLAS scratch buffers, allocated lazily on first cuBLAS call per stream | `cublas_workspaces` / `cublas_workspace_sizes` (`ggml/src/ggml-cuda/common.cuh`) |
 | size formula | `GGML_CUDA_MAX_STREAMS × (32 MiB if cc >= GGML_CUDA_CC_HOPPER else 4 MiB)` — `GGML_CUDA_MAX_STREAMS` is 8; per-stream size set by compute capability | `common.cuh` |
-| cc source | the log's `system_info` line (`CUDA : ARCHS = 1200` → cc 12.0) | `memory_budget.py` (`RE_SYSINFO`) |
+| cc source | the log's `system_info` line (`CUDA : ARCHS = 1200` → cc 12.0) | `llama_lens.py` (`RE_SYSINFO`) |
 | why the fit misses it | the fit is computed at load time, before any stream is created | — |
 
 The row is the maximum: 8 streams × 32 MiB. A live reading shows less until all
@@ -77,11 +77,11 @@ load-time log: its dynamic remainder is printed nowhere. The fit line's
 
 | Fact | Value | Source (symbol) |
 |---|---|---|
-| what it is | one context's persistent `galloc` compute buffer — the pool's floor | `memory_budget.py` |
+| what it is | one context's persistent `galloc` compute buffer — the pool's floor | `llama_lens.py` |
 | one row per context | `sched_reserve` prints a device/host pair per `llama_context`; a speculative run has two live at once, split at the `creating MTP draft context against the target model` log line (`common/speculative.cpp`). Rows print `Compute Buffer (model)` / `(draft)`; a single-context run keeps the bare name | `llama_context::sched_reserve` (`src/llama-context.cpp`), its `compute buffer size =` record |
-| where the number comes from | the chosen pass's `sched_reserve: <buf> compute buffer size = <MiB>` records, grouped by context; a context that re-reserves keeps the **last** figure it printed — the buffer that stayed live, not a sum of its trials | `RE_COMPUTE`, `gather_facts`'s `reserves` (`memory_budget.py`) |
-| its Source cell | `log sched_reserve` — the record that sized that row | `build_rows` (`memory_budget.py`) |
-| fit fallback | when the pass states no reserve (a load killed before reserving), the row falls back to the fit record's `compute` column — the log's only figure for that buffer — and its Source reads `log fit`. A row shape neither needle reads is counted and kept going, printing dashes and `log fit (N rows unread)`; a parse gap stays visible, never a category the run never allocated | `compute_specs`, `RE_FIT_ROWISH`, the block reader (`memory_budget.py`) |
+| where the number comes from | the chosen pass's `sched_reserve: <buf> compute buffer size = <MiB>` records, grouped by context; a context that re-reserves keeps the **last** figure it printed — the buffer that stayed live, not a sum of its trials | `RE_COMPUTE`, `gather_facts`'s `reserves` (`llama_lens.py`) |
+| its Source cell | `log sched_reserve` — the record that sized that row | `build_rows` (`llama_lens.py`) |
+| fit fallback | when the pass states no reserve (a load killed before reserving), the row falls back to the fit record's `compute` column — the log's only figure for that buffer — and its Source reads `log fit`. A row shape neither needle reads is counted and kept going, printing dashes and `log fit (N rows unread)`; a parse gap stays visible, never a category the run never allocated | `compute_specs`, `RE_FIT_ROWISH`, the block reader (`llama_lens.py`) |
 | what it is NOT | not a live reading, not the pool's size, and not the fit block's `compute` column when reserves exist — a fit block states the ONE attempt it was fitting, so reading it on a two-context run puts one context's buffer on the table as the run's whole compute cost | `llama_context::memory_breakdown` (`src/llama-context.cpp`) |
 
 These are the only place the table prints the run's buffers. The fit `model`,
@@ -95,11 +95,11 @@ sits next to a live VRAM reading.
 | Fact | Value | Source (symbol) |
 |---|---|---|
 | what it is | the hidden-state rows a speculative run hands its draft context the target's features through — `h_nextn`, an engine handoff, not model state | `llama_context::h_nextn_dev_alloc` (`src/llama-context.cpp`) |
-| where the number comes from | the log's own `h_nextn_dev_alloc: <buf> h_nextn buffer size = <MiB>` record | `RE_NEXTN` (`memory_budget.py`) |
+| where the number comes from | the log's own `h_nextn_dev_alloc: <buf> h_nextn buffer size = <MiB>` record | `RE_NEXTN` (`llama_lens.py`) |
 | size formula | `ggml_new_tensor_2d(F32, n_embd_out, n_batch + n_seq_max)` — e.g. 2560 × 2049 × 4 B = 20.01 MiB | `h_nextn_dev_alloc` (`src/llama-context.cpp`) |
 | placement | the device that record names: `h_nextn_dev_dev = model.dev_output()`, buffer type from that device | `h_nextn_dev_alloc`, `llama_model::dev_output` |
 | when it exists | only while an MTP draft impl turns device rows on (`llama_set_embeddings_nextn_dev`, inside `common_speculative_impl_draft_mtp`), released by its destructor; if the device rows cannot be allocated, llama.cpp logs `extracting the h_nextn rows to host memory` and prints no record, so nothing appears here | `common_speculative_impl_draft_mtp` (`common/speculative.cpp`), `h_nextn_dev_alloc` host fallback (`src/llama-context.cpp`) |
-| its Source cell | `log` — record-stated and resident, so cells print bare, no `<=`, no footnote item | `build_rows` (`memory_budget.py`) |
+| its Source cell | `log` — record-stated and resident, so cells print bare, no `<=`, no footnote item | `build_rows` (`llama_lens.py`) |
 | what it is NOT | not in any of `memory_breakdown`'s sums (model, cache, MoE cache, compute): the fit block hides it in `unaccounted`. And not under `RECURRENT STATE`: a recurrent state is a memo sized from the GGUF's `ssm` fields, saved with the cache, counted in the fit `context` column — `h_nextn` is sized by batch shape and never saved | `llama_context::memory_breakdown`; `llama_memory_hybrid`'s `mem_attn` / `mem_recr` (`src/llama-memory-hybrid.cpp`) |
 
 ---
@@ -108,10 +108,10 @@ sits next to a live VRAM reading.
 
 | Fact | Value | Source (symbol) |
 |---|---|---|
-| what it is | the LoRA adapter's tensor bytes, loaded as a separate GGUF beside the model | `memory_budget.py` (`LoRA ADAPTER` root row) |
+| what it is | the LoRA adapter's tensor bytes, loaded as a separate GGUF beside the model | `llama_lens.py` (`LoRA ADAPTER` root row) |
 | where the numbers come from | total: the GGUF header's tensor count; placement: the log's `<device> buffer size = <MiB>` record (a CPU variant prints `CPU buffer size` and lands in DISK) | `RE_LORA_BUF`, `RE_LORA_TENSOR`, the `llama_adapter_lora_init_impl` records |
-| its Source cell | `GGUF + log` — a measured figure, so no `<=` mark and no footnote item | `build_rows` (`memory_budget.py`) |
-| why it sits beside the model | its tensors never join a model's categories: a separate GGUF with its own block and total, keyed to the `loading lora adapter from` record | `resolve_ggufs` (`memory_budget.py`) |
+| its Source cell | `GGUF + log` — a measured figure, so no `<=` mark and no footnote item | `build_rows` (`llama_lens.py`) |
+| why it sits beside the model | its tensors never join a model's categories: a separate GGUF with its own block and total, keyed to the `loading lora adapter from` record | `resolve_ggufs` (`llama_lens.py`) |
 
 ---
 
@@ -120,13 +120,13 @@ sits next to a live VRAM reading.
 | Fact | Value | Source (symbol) |
 |---|---|---|
 | what it is | the K/V of the QSA layers of a qwen4exp model in a sparse, unlinked file in `<dir>`, mapped to host memory and used as a normal CPU buffer; the indexer cache, GDN state and the other layers stay on the device | `llama_kv_cache` constructor's `LLAMA_KV_MMAP_DIR` branch, `kv_file_map`, `layer_in_file` (`src/llama-kv-cache.cpp`) |
-| where the number comes from | the log's own `llama_kv_cache: mmap KV buffer size = <MiB> (<N> layers, file-backed in <dir>)` record — the file's own size, with every tensor padded to a 4 KiB page (`GGML_PAD`) | `RE_KVMMAP` (`memory_budget.py`) |
-| no new row | the split adds no row: each `KV CACHE` instance row keeps its name from its context's `size =` record (layers, cells, quants), and the directory the mmap record states prints nowhere — the DISK column already says these bytes are file pages | `_kv_block_mmap` (`memory_budget.py`) |
-| how the bytes split | the instance row's bytes split between its device's `<buf> KV buffer size` record — which covers the device layers only — in VRAM/RAM, and the file record's MiB in DISK; the parent sums the instance rows, so the printed total is the records' sum, standing above the raw `size =` figure because the page padding | `_kv_block_mmap` (`memory_budget.py`) |
-| its column | DISK, as the `CPU_Mapped` rule counts file pages: the OS page cache holds the hot rows in RAM and the sparse file holds the rest on disk | `place_of` (`memory_budget.py`) |
-| per context | tagged by context like the compute and recurrent records: the MTP draft context maps its one layer too and prints its own record, landing in the draft's own instance row | `_h_kvmmapp` (`memory_budget.py`) |
+| where the number comes from | the log's own `llama_kv_cache: mmap KV buffer size = <MiB> (<N> layers, file-backed in <dir>)` record — the file's own size, with every tensor padded to a 4 KiB page (`GGML_PAD`) | `RE_KVMMAP` (`llama_lens.py`) |
+| no new row | the split adds no row: each `KV CACHE` instance row keeps its name from its context's `size =` record (layers, cells, quants), and the directory the mmap record states prints nowhere — the DISK column already says these bytes are file pages | `_kv_block_mmap` (`llama_lens.py`) |
+| how the bytes split | the instance row's bytes split between its device's `<buf> KV buffer size` record — which covers the device layers only — in VRAM/RAM, and the file record's MiB in DISK; the parent sums the instance rows, so the printed total is the records' sum, standing above the raw `size =` figure because the page padding | `_kv_block_mmap` (`llama_lens.py`) |
+| its column | DISK, as the `CPU_Mapped` rule counts file pages: the OS page cache holds the hot rows in RAM and the sparse file holds the rest on disk | `place_of` (`llama_lens.py`) |
+| per context | tagged by context like the compute and recurrent records: the MTP draft context maps its one layer too and prints its own record, landing in the draft's own instance row | `_h_kvmmapp` (`llama_lens.py`) |
 | rotation matrices | stay on the device: `init_rotation` allocates them on the layer's device buffer, not the file-backed cache, so the `Rotation Buffers` row reads its own record's placement | `init_rotation` (`src/llama-kv-cache.cpp`) |
-| its Source cell | `log` — record-stated, so cells print bare, no `<=`, no footnote item | `build_rows` (`memory_budget.py`) |
+| its Source cell | `log` — record-stated, so cells print bare, no `<=`, no footnote item | `build_rows` (`llama_lens.py`) |
 | what it is NOT | not a live reading: the file is sparse and `clear()` punches a hole rather than writing zeros, so the mapped size is the budget figure, not the resident one. And the per-layer `dev = ` record still names the device for the file-backed layers — it prints before the in-file decision — so it does not place them | `llama_kv_cache::clear` (`src/llama-kv-cache.cpp`) |
 
 ---
@@ -143,20 +143,20 @@ Buffers:  <backend> <size> GiB in <count>, … (log)
 
 | Fact | Value | Source (symbol) |
 |---|---|---|
-| what the line is | that pass's `load_tensors: <buffer> model buffer size =` records grouped by buffer name, with the count of buffers of that name. Buffer names are llama.cpp's backends plus `CPU_Mapped` | `RE_BUFFER` (`memory_budget.py`); `CPU_Mapped` name string (`ggml/src/ggml-backend.cpp`) |
-| which records it can come from | the chosen pass only: the scan stops at the end of the last `model loaded` or fit record found by `rfind` over a read-only mapping, so request chatter and shutdown lines are never decoded and nothing a request logged can change a placement column | `scan_boundary` (`memory_budget.py`) |
-| the frame's input lines | `Log: <path> (<size>, mtime <when>)` and `parsed X% of records` — which file, when it last changed, what fraction the scan read. A re-render is a comparison only when those two lines match | `scan_log`'s `"log"` key, printed in `main()` (`memory_budget.py`) |
-| how frames are re-checked | `python3 check.py --golden /tmp/memory-budget/golden` renders every `.log` in the logs directory (`--logs-dir` names it) and diffs each frame against its stored copy, with those two input lines cut from both sides: a live log that moved passes and says `(log input moved)`; a changed row fails with its diff | `check.py` (`golden_step`) |
-| why placement cells can sum under a row's Total | a tensor joins a column from a record that NAMES it (`buffer type overridden to X`, `lazy read enabled`, `done_getting_tensors: tensor 'X' … using CPU instead`), from the record naming its block's layer's device (`load_tensors: layer N assigned to device X`, DEBUG — one per repeating layer plus the output layer), or — derived, and the Source cell says so — from the output layer's record. `(and N others)` groups name one tensor, not N; a tensor none of these reaches stays unattributed, and its bytes are named by the row's Source cell (or the rows under it) | placement pass (`RE_LAYERNET`, `RE_OUTLAYER`, `layer_of()` in `memory_budget.py`) |
-| how an un-named tensor is placed | an unnamed tensor sits where its layer sits — VRAM if the log assigned that layer to a device, RAM if to the CPU — and `use_mmap` puts it on disk. `none` puts every layer on the CPU; `dio` puts every tensor on VRAM. The derivation is labelled (`GGUF + log (N derived)`) and the footnote's `load_mode derivation` item explains it | `gather_facts` (`memory_budget.py`) |
+| what the line is | that pass's `load_tensors: <buffer> model buffer size =` records grouped by buffer name, with the count of buffers of that name. Buffer names are llama.cpp's backends plus `CPU_Mapped` | `RE_BUFFER` (`llama_lens.py`); `CPU_Mapped` name string (`ggml/src/ggml-backend.cpp`) |
+| which records it can come from | the chosen pass only: the scan stops at the end of the last `model loaded` or fit record found by `rfind` over a read-only mapping, so request chatter and shutdown lines are never decoded and nothing a request logged can change a placement column | `scan_boundary` (`llama_lens.py`) |
+| the frame's input lines | `Log: <path> (<size>, mtime <when>)` and `parsed X% of records` — which file, when it last changed, what fraction the scan read. A re-render is a comparison only when those two lines match | `scan_log`'s `"log"` key, printed in `main()` (`llama_lens.py`) |
+| how frames are re-checked | `python3 check.py --golden /tmp/llama-lens/golden` renders every `.log` in the logs directory (`--logs-dir` names it) and diffs each frame against its stored copy, with those two input lines cut from both sides: a live log that moved passes and says `(log input moved)`; a changed row fails with its diff | `check.py` (`golden_step`) |
+| why placement cells can sum under a row's Total | a tensor joins a column from a record that NAMES it (`buffer type overridden to X`, `lazy read enabled`, `done_getting_tensors: tensor 'X' … using CPU instead`), from the record naming its block's layer's device (`load_tensors: layer N assigned to device X`, DEBUG — one per repeating layer plus the output layer), or — derived, and the Source cell says so — from the output layer's record. `(and N others)` groups name one tensor, not N; a tensor none of these reaches stays unattributed, and its bytes are named by the row's Source cell (or the rows under it) | placement pass (`RE_LAYERNET`, `RE_OUTLAYER`, `layer_of()` in `llama_lens.py`) |
+| how an un-named tensor is placed | an unnamed tensor sits where its layer sits — VRAM if the log assigned that layer to a device, RAM if to the CPU — and `use_mmap` puts it on disk. `none` puts every layer on the CPU; `dio` puts every tensor on VRAM. The derivation is labelled (`GGUF + log (N derived)`) and the footnote's `load_mode derivation` item explains it | `gather_facts` (`llama_lens.py`) |
 | why a block number is an address | every tensor gets its layer's buffer list; any block that is not a model layer goes with the output: `buft_list_layer = tn.bid < dev_layer.size() ? dev_layer.at(tn.bid).buft_list : dev_output.buft_list` | `llama-model-loader.cpp` (`buft_list_layer` selection), `llama_model::dev_output` |
 | why an output/input name is placed | the tensor table gives every name a layer class: `output.weight`, `output_norm.weight` and the `output_hc_*` heads are `LLM_TENSOR_LAYER_OUTPUT`, so they load with `dev_output`; `token_embd.weight` and `per_layer_token_embd.weight` are `LLM_TENSOR_LAYER_INPUT`, which llama.cpp pins to the CPU without a record, so an input name the log never names stays a dash | the layer-class table in `src/llama-arch.cpp`; the enum in `src/llama-arch.h` |
-| what the runtime rows account for | one `Compute Buffer` row per context's `sched_reserve` pair, plus `Nextn Buffer` from its own record — every buffer the log states reaches a placement column; the fit block feeds a compute row only when the pass states no reserve at all | `RE_COMPUTE`, `RE_NEXTN`, `compute_specs` (`memory_budget.py`) |
-| why a draft's zero cannot delete a state | `llama_memory_recurrent: size` prints once per context; a draft's `0.00` says only that the draft holds none. Records are tagged by context (split at `creating MTP draft context`) and summed, so the target's state stays on the table | `RE_RECURRED` (`memory_budget.py`); `llama_memory_hybrid`'s `mem_attn` / `mem_recr` |
+| what the runtime rows account for | one `Compute Buffer` row per context's `sched_reserve` pair, plus `Nextn Buffer` from its own record — every buffer the log states reaches a placement column; the fit block feeds a compute row only when the pass states no reserve at all | `RE_COMPUTE`, `RE_NEXTN`, `compute_specs` (`llama_lens.py`) |
+| why a draft's zero cannot delete a state | `llama_memory_recurrent: size` prints once per context; a draft's `0.00` says only that the draft holds none. Records are tagged by context (split at `creating MTP draft context`) and summed, so the target's state stays on the table | `RE_RECURRED` (`llama_lens.py`); `llama_memory_hybrid`'s `mem_attn` / `mem_recr` |
 | how to reconcile a frame | each row's VRAM/RAM/DISK cells sum to the `Buffers:` line's figure for that backend; the `<=` mark on the derived scratch rows carries up to the parent and `TOTAL`. The specific figures depend on the log and drift with it | that frame's `Buffers:` line vs its rows |
-| what `<=` means here | the most a line item can cost, not what the run holds: one SSM pool sized for the largest layer, cuBLAS at `GGML_CUDA_MAX_STREAMS` × 32 MiB. The mark spreads up a column only — VRAM marked (the scratch rows are device allocations), RAM and DISK not | `fmt_row(..., max_cols=...)`, `_mark_cols()` (`memory_budget.py`); the footnote's `<=` line |
-| dash vs zero | a column that sums to nothing prints `-`, never `0.00`: nothing attributed is not nothing allocated | `gib_named()` (`memory_budget.py`) |
-| why the KV DISK cell is not in the `Buffers:` line | the file-backed K/V is the cache's own record, not a loader buffer record: it prints in the `KV CACHE` row's DISK cell and `TOTAL`'s, and the `Buffers:` line never carries it | `RE_KVMMAP` vs `RE_BUFFER` (`memory_budget.py`) |
+| what `<=` means here | the most a line item can cost, not what the run holds: one SSM pool sized for the largest layer, cuBLAS at `GGML_CUDA_MAX_STREAMS` × 32 MiB. The mark spreads up a column only — VRAM marked (the scratch rows are device allocations), RAM and DISK not | `fmt_row(..., max_cols=...)`, `_mark_cols()` (`llama_lens.py`); the footnote's `<=` line |
+| dash vs zero | a column that sums to nothing prints `-`, never `0.00`: nothing attributed is not nothing allocated | `gib_named()` (`llama_lens.py`) |
+| why the KV DISK cell is not in the `Buffers:` line | the file-backed K/V is the cache's own record, not a loader buffer record: it prints in the `KV CACHE` row's DISK cell and `TOTAL`'s, and the `Buffers:` line never carries it | `RE_KVMMAP` vs `RE_BUFFER` (`llama_lens.py`) |
 
 ---
 

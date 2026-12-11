@@ -5,7 +5,7 @@ A change here is done when a fixed set of steps passes, and that set used to be
 prose in AGENTS.md, so each run re-derived it and each typo in it cost a cycle.
 This script IS the set:
 
-  suite     test_memory_budget.py, run as its own `__main__` (it prints one line
+  suite     test_llama_lens.py, run as its own `__main__` (it prints one line
             per test - OK, SKIP with the reason, FAIL - and its own `OK  (N
             tests)` line is echoed here);
   compile   every module of this project compiled from source. Nothing is
@@ -14,7 +14,7 @@ This script IS the set:
             ruff.toml. A finding is a failed step. The run passes
             `--no-cache`, so no `.ruff_cache` lands in the directory being
             checked; a missing ruff fails the step by name;
-  render    every log in the logs directory through memory_budget.py.
+  render    every log in the logs directory through llama_lens.py.
             A render must exit 0. Its frame's `Log:` line - the file, its size,
             its mtime, and how far the scan read - says which input produced it,
             and is printed beside the step for that reason.
@@ -29,7 +29,7 @@ Run:
     --golden DIR      diff every render against stored output in DIR, recorded
                       on a first run - the only writes this script makes, and
                       only under the DIR you name (scratch lives under
-                      `/tmp/memory-budget/`, never in this directory). The frame's
+                      `/tmp/llama-lens/`, never in this directory). The frame's
                       `Log:`/`parsed` lines are cut from both sides before that
                       diff: they name the input, and a live log grows and is
                       truncated between runs, so moved input is not a code
@@ -53,10 +53,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # lives.
 MONITOR_DEFAULT = os.environ.get("MONITOR_DIR") or HERE
 
-SUITES = ("test_memory_budget.py",)
-MODULES = ("memory_budget.py",
-           "test_memory_budget.py", "check.py")
-BUDGET = "memory_budget.py"
+SUITES = ("test_llama_lens.py",)
+MODULES = ("llama_lens.py",
+           "test_llama_lens.py", "check.py")
+BUDGET = "llama_lens.py"
 INPUT_MARKS = ("Log:", "          parsed ")  # the frame's own input fingerprint
 PY = sys.executable
 
