@@ -17,5 +17,8 @@ golden_lens/
 *.log
 logs/
 
+# Saved snapshot frames are not part of this repo
+snapshots/
+
 # Agent permissions belong to the checkout, not the repo
 .claude/

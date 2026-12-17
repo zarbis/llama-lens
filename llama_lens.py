@@ -36,6 +36,18 @@ Usage:
     keeps the root order the table has always printed. `name` orders the rows
     alphabetically instead: two configs' frames then print in the same order,
     so a diff lights up only the changed cells.
+
+    snapshot subcommand (saves frames across llama-swap config reloads):
+        python3 llama_lens.py snapshot compare [MODEL_ID] [--log PATH] [--api URL]
+        python3 llama_lens.py snapshot list [MODEL_ID] [--all] [--api URL]
+        python3 llama_lens.py snapshot diff <MODEL_ID> <tsA> [<tsB>]
+    compare renders the live log in-process (the diffable params: header,
+    footer, source, color off, sort=name), diffs it against the latest saved
+    frame, and saves frame.txt/meta.json/log-copy under snapshots/<MODEL_ID>/<ts>/.
+    The log default is --log, else $MONITOR_DIR/logs/<MODEL_ID>.log, else this
+    checkout's logs/; compare auto-detects the loaded model from llama-swap's
+    /v1/models when MODEL_ID is omitted. The renderer is render_frame_text,
+    called in-process - no subprocess, no --tool.
 """
 import argparse
 import json
@@ -3040,12 +3052,12 @@ def build_table(facts: Facts, color: bool = True, footer: bool = False,
     return "\n".join(out)
 
 
-def _cli_missing(resolved, args):
+def _cli_missing(resolved, shards):
     # Only a path named on the command line is the CLI's error to name;
     # a path the log states and this shell cannot open is a line the
     # frame prints and leaves uncounted.
     if resolved.files_src in ("args", "args + log paths"):
-        return [m for m in resolved.missing if m in args.shards]
+        return [m for m in resolved.missing if m in (shards or [])]
     return []
 
 
@@ -3058,49 +3070,78 @@ def _no_model_items(resolved):
                       "nothing named on the command line"]
 
 
+class RenderError(Exception):
+    """The render could not produce a frame: a missing log, an unlocatable
+    model, or an unreadable GGUF header. The caller turns it into its own
+    error line - main() prints and exits non-zero, and snapshot's in-process
+    render surfaces it the same way (an in-process render has no exit code)."""
+
+
+def render_frame_text(log_path: str, color: bool = True, header: bool = False,
+                      footer: bool = False, source: bool = False,
+                      sort: str = "vram", shards: list | None = None) -> str:
+    """Scan, resolve, read, gather, and render one frame's text.
+
+    The single source of truth for what a frame prints: main() calls this for
+    the CLI's default path, and snapshot calls it in-process for its diffable
+    frame, so the two can never drift. The accounting rules (root rows, fold,
+    `<=` mark, TOTAL, footnote) live behind build_table; this seam only wires
+    scan -> resolve -> headers -> gather -> text. Raises RenderError when the
+    log is missing, the model unlocatable, or a header unreadable.
+    """
+    if not os.path.isfile(log_path):
+        raise RenderError("log file not found: %s" % log_path)
+    L = scan_log(log_path)
+    resolved = resolve_ggufs(L, shards)
+    cli_missing = _cli_missing(resolved, shards)
+    if cli_missing:
+        raise RenderError("shard file not found: %s" % ", ".join(cli_missing))
+    if not resolved.model:
+        raise RenderError("no model GGUF found:\n  - "
+                          + "\n  - ".join(_no_model_items(resolved)))
+    headers = read_headers(resolved)
+    if headers.err:
+        raise RenderError(headers.err)
+    facts = gather_facts(L, resolved, headers)
+    parts = []
+    if header:
+        parts.append(build_header(L, resolved, headers))
+    parts.append(build_table(facts, color=color, footer=footer,
+                             show_source=source, sort=sort))
+    return "\n".join(parts)
+
+
 def main() -> int:
+    # `snapshot` is a subcommand, not a log path: dispatch before parse_args
+    # and hand snapshot the tokens after it. The renderer's startup path below
+    # is untouched.
+    if len(sys.argv) > 1 and sys.argv[1] == "snapshot":
+        # A routine snapshot run must not leave a __pycache__ beside the
+        # source - the repo's bytecode-writing-off rule - so the lazy import
+        # of the local module turns bytecode writing off first.
+        sys.dont_write_bytecode = True
+        try:
+            import snapshot
+        except ImportError:
+            # The bare renderer is a single file (the curl pipe runs it from
+            # stdin, with no checkout beside it); the subcommand needs
+            # snapshot.py next to this script. Name what is missing, never a
+            # raw traceback.
+            return die("snapshot subcommand needs snapshot.py beside this "
+                       "script - run llama_lens.py from the checkout")
+        return snapshot.main(sys.argv[2:])
+
     args = parse_args(sys.argv[1:])
     if not args.log:
         return die("no log given (a log path is required)")
-    if not os.path.isfile(args.log):
-        return die("log file not found: %s" % args.log)
-
-    # Scan the log: passes, values, the files it names.
-    L = scan_log(args.log)
-
-    # Locate the GGUFs to read: the log's own records, or the shards named on
-    # the command line. Which file is the model and which is another one is the
-    # resolver's rule either way, so the frame keeps one block and one total
-    # per GGUF. An explicit path this shell cannot open is the CLI's error to
-    # name; a path the log states and this shell cannot open is a line the
-    # frame prints and leaves uncounted.
-    resolved = resolve_ggufs(L, args.shards)
-    cli_missing = _cli_missing(resolved, args)
-    if cli_missing:
-        return die("shard file not found: %s" % ", ".join(cli_missing))
-    if not resolved.model:
-        return die("no model GGUF found:\n  - " + "\n  - ".join(_no_model_items(resolved)))
-
-    # Every entry is a (path this shell can open, the path the log spells)
-    # pair, so the log's own per-file figures - tensor count, file size, file
-    # type - can be looked up against the file they describe. Headers are read
-    # per file kind and never merged across kinds: a projector's or a second
-    # model's tensors are not the model's tensors.
-    headers = read_headers(resolved)
-    if headers.err:
-        return die(headers.err)
-
-    facts = gather_facts(L, resolved, headers)
-    if args.header == "on":
-        print(build_header(L, resolved, headers))
-    # ---- the table ----------------------------------------------------------
-    # The table is built by build_table, which takes the gathered facts and
-    # returns the printed text; main() prints it. The accounting rules (the
-    # root rows, the fold, the `<=` mark, the TOTAL, the footnote) all live
-    # behind that seam, so a test can feed a facts dict and check the rows.
-    print(build_table(facts, color=args.color == "on", footer=args.footer == "on",
-                      show_source=args.source == "on", sort=args.sort))
-
+    try:
+        print(render_frame_text(args.log, color=args.color == "on",
+                                header=args.header == "on",
+                                footer=args.footer == "on",
+                                source=args.source == "on", sort=args.sort,
+                                shards=args.shards))
+    except RenderError as e:
+        return die(str(e))
     return 0
 
 

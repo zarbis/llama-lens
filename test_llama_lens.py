@@ -2060,7 +2060,13 @@ def test_read_only_contract():
                # dataclasses builds the row value type: a name and a default,
                # no file, no process, no socket - the same kind of import as
                # `typing`, and here for `Row`, whose fields the tests read.
-               "dataclasses"}
+               "dataclasses",
+               # snapshot is a local module this checkout owns: the dispatcher
+               # imports it lazily for the `snapshot` subcommand. No file, no
+               # process, no socket in llama_lens.py itself - the writes,
+               # subprocess, and HTTP live in snapshot.py, outside this scan,
+               # exactly as check.py is exempt.
+               "snapshot"}
     forbidden_calls = {"system", "popen", "remove", "unlink", "rmdir", "makedirs",
                        "mkdir", "rename", "symlink", "link", "chmod", "utime", "kill",
                        "fsync", "ftruncate", "truncate", "urlopen", "Request",

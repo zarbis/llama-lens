@@ -28,6 +28,24 @@ Straight from the internet, no clone:
     curl -fsSL https://raw.githubusercontent.com/zarbis/llama-lens/main/llama_lens.py \
         | python3 - /path/to/verbose.log
 
+## Snapshot across reloads
+
+llama.cpp truncates `logs/<MODEL_ID>.log` on every config reload, so only one
+configuration's log exists at a time. The `snapshot` subcommand saves each
+reload's frame and diffs it against the last one:
+
+    python3 llama_lens.py snapshot compare [MODEL_ID]   # render, diff, save
+    python3 llama_lens.py snapshot list [MODEL_ID] [--all]
+    python3 llama_lens.py snapshot diff <MODEL_ID> <tsA> [<tsB>]
+
+`compare` renders the live log in-process (the diffable frame params), diffs it
+against the latest saved frame, and saves `frame.txt` / `meta.json` / a log copy
+under `snapshots/<MODEL_ID>/<timestamp>/`. When `MODEL_ID` is omitted it
+auto-detects the loaded model from llama-swap's `/v1/models` (`--api` or
+`$MEMSNAP_API` overrides the base URL). The log default is `--log PATH`, else
+`$MONITOR_DIR/logs/<MODEL_ID>.log`, else this checkout's `logs/`. This supersedes
+the retired `memsnap` tool; existing snapshots were migrated into `snapshots/`.
+
 ## What it does
 
 - reads the verbose log for model file locations and tensor placements

@@ -13,8 +13,10 @@ on its own.
 
 | File | Owns |
 |---|---|
-| `llama_lens.py` | the whole tool: log scan, GGUF header walk, table |
+| `llama_lens.py` | the whole tool: log scan, GGUF header walk, table; the `snapshot` dispatcher |
 | `test_llama_lens.py` | offline tests (no network, GPU, root, or gguf-py) |
+| `snapshot.py` | the `snapshot` subcommand: save/diff frames across reloads (writes, HTTP, snapshots) |
+| `test_snapshot.py` | offline tests for snapshot (no network, renderer stubbed) |
 | `check.py` | the one check command: suite, compile, lint, render, goldens |
 | `ruff.toml` | lint rules: the small set the code complies with + house-style ignores |
 | `pyproject.toml` | quality config: ruff, mypy, basedpyright, pytest |
@@ -45,6 +47,12 @@ it picked when that directory holds no `.log`.
   `py_compile`, and why it and the tests run with bytecode writing off: an
   imported module would otherwise leave a `__pycache__` beside the very files
   being checked.
+- `snapshot.py` is exempt from this scan exactly as `check.py` is: its writes
+  (the snapshot dirs), its HTTP (llama-swap's API), and its in-process render
+  live outside `llama_lens.py`'s parse tree. `llama_lens.py` itself imports
+  `snapshot` lazily for the `snapshot` subcommand — a local module, no file, no
+  process, no socket in `llama_lens.py` — and that import is the one exemption
+  `test_read_only_contract` names alongside `dataclasses`.
 
 ## Rules a change has to keep
 
@@ -310,11 +318,23 @@ sized for the worst case.
   and `--sort total` prints the order the table has always printed. A bad
   flag, a flag without its value, a missing file, or an unlocatable model
   exits non-zero naming what was missing.
+- Snapshot a reload: `python3 llama_lens.py snapshot compare [MODEL_ID]` renders
+  the live log in-process (header/footer/source/color off, `sort=name`), diffs
+  it against the latest saved frame, and saves `frame.txt`/`meta.json`/log-copy
+  under `snapshots/<MODEL_ID>/<timestamp>/`. `snapshot list [MODEL_ID] [--all]`
+  lists saved frames; `snapshot diff <MODEL_ID> <tsA> [<tsB>]` diffs two saved
+  frames. The log default is `--log PATH`, else `$MONITOR_DIR/logs/<MODEL_ID>.log`,
+  else this checkout's `logs/`; `compare` auto-detects the loaded model from
+  llama-swap's `/v1/models` when MODEL_ID is omitted (`--api` or `$MEMSNAP_API`
+  overrides the base URL). The renderer is `llama_lens.render_frame_text`, called
+  in-process — no subprocess, no `--tool`.
 - Tests: `python3 test_llama_lens.py` → one labelled line per test (`OK`,
   `SKIP (why)`, `FAIL`), then `OK  (N tests)` — `OK  (N tests, k skipped)` when
   the logs directory is missing, each skip naming the path it looked at (a
   self-invoking `__main__`, no network). A passing test is never silent, so a
-  test that printed nothing is a test that does not exist.
+  test that printed nothing is a test that does not exist. `python3
+  test_snapshot.py` runs the same harness for the snapshot subcommand (renderer
+  stubbed, no network); `check.py` runs both suites.
 - Done means `python3 check.py` prints `OK  (N steps)`: the suite, every module
   compiled from source without writing, ruff over the same modules (`ruff.toml`),
   and every log in the logs directory rendered through the tool (`--logs-dir DIR`
