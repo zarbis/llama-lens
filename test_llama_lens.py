@@ -215,6 +215,23 @@ def tmp(name):
     return os.path.join(WORK.name, name)
 
 
+def kv_row(size: float, place: str | None = None, dev=None, host=None,
+           disk: float = 0.0, indexer: bool = False, layers: int = 1, **cells) -> dict:
+    """One KV instance row in the shape `_kv_instances` hands the builder.
+
+    A cache whose records state no bytes keeps its `size =` figure and takes
+    `place`: pass `place` and the bytes land in that column. A cache whose
+    records DO state bytes splits them - pass `dev`/`host`/`disk` and leave
+    `place` None, because those records already said where each byte sits.
+    """
+    return {"layers": layers, "cells": 100000, "seqs": "1/1", "size": size,
+            "k_quant": "f16", "v_quant": "f16", "v_mib": 0.0,
+            "bytes": size, "disk": disk, "place": place,
+            "dev": size if place == "device" else (dev or 0.0),
+            "host": size if place == "host" else (host or 0.0),
+            "indexer": indexer, **cells}
+
+
 def base_facts() -> gr.Facts:
     """A minimal facts dict for build_table: one TENSORS category, nothing else.
 
@@ -227,8 +244,7 @@ def base_facts() -> gr.Facts:
                                        "device_bytes": 0, "host_bytes": 0,
                                        "disk_bytes": 0}},
         "tensors": {"total": 25165824, "dev": 0, "host": 0, "disk": 0, "count": 1},
-        "kv_rows": [], "kv_mib": 0.0, "kv_place": None,
-        "kv_mmap": False, "kv_mmap_rows": [],
+        "kv_rows": [],
         "rotation": [],
         "rot_mib": 0.0,
         "recur_mib": None, "recur_place": None, "rs_rows": [],
@@ -1305,6 +1321,242 @@ def test_kv_without_mmap_keeps_its_size_total():
     assert not any(r.name.strip().startswith("mmap KV") for r in all_rows)
 
 
+def test_place_of_reads_the_mapped_buffer_types():
+    """A `_Mapped` buffer type is pinned host RAM; `CPU_Mapped` is file pages.
+
+    The zero-copy mapped KV buffer (`ggml_backend_cuda_mapped_buffer_type`) is
+    `cudaHostAlloc`'d pinned host RAM the device reads without a copy, and the
+    record says `0 MiB VRAM` beside it, so those bytes are RAM - while
+    `CPU_Mapped` is the mmap'd sparse file, whose pages count as DISK.
+    """
+    assert ll.place_of("CPU_Mapped") == "disk"
+    assert ll.place_of("CUDA0_Mapped") == "host"
+    assert ll.place_of("HIP0_Mapped") == "host"
+    assert ll.place_of("MUSA0_Mapped") == "host"
+    assert ll.place_of("CUDA_Host") == "host"
+    assert ll.place_of("CUDA0") == "device"
+
+
+def test_the_mapped_record_puts_the_cache_in_ram():
+    """The zero-copy mapped cache's bytes are RAM, and its indexer sits beside
+    it in VRAM.
+
+    `CUDA0_Mapped KV buffer size` states the pinned host buffers' MiB, so that
+    cache's row prints in the RAM column; the `operator(): creating indexer KV
+    cache` record names the cache that follows it - the K-only `-cti` cache,
+    whose own records place it on the device - and says so in the row's name.
+    Bytes are already counted in the `size =` figure, so the indexer record
+    changes the name, not the total.
+    """
+    shard = make_gguf(tmp("mappedkv.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = make_log_lines(tmp("mappedkv.log"), [
+        LOAD_PASS_MMAP,
+        'llama_kv_cache: layer 0: dev = CUDA0_Mapped',
+        'llama_kv_cache: CUDA0_Mapped KV buffer size =  100.00 MiB'
+        ' (1 per-layer pinned host buffers, 0 MiB VRAM)',
+        'llama_kv_cache: size = 100.00 MiB ( 100000 cells,  1 layers,  1/1 seqs),'
+        ' K (q4_0): 50.00 MiB, V (q4_0): 50.00 MiB',
+        'operator(): creating indexer KV cache, size = 250112 cells, type = q4_0',
+        'llama_kv_cache: layer 0: dev = CUDA0',
+        'llama_kv_cache:      CUDA0 KV buffer size =  40.00 MiB',
+        'llama_kv_cache: size =  40.00 MiB ( 250112 cells,  1 layers,  1/1 seqs),'
+        ' K (q4_0): 40.00 MiB, V (q4_0):  0.00 MiB',
+        MODEL_LOADED,
+    ])
+    all_rows, _roots = rows_for(log, [shard])
+    main = row_named(all_rows, "1 Layers (100K: q4_0/q4_0)")
+    idx = row_named(all_rows, "Indexer (1 Layers, 250K: q4_0)")
+    assert _num(main.ram) == round(100.0 / 1024, 2), main
+    assert _num(main.vram) is None, main
+    assert _num(idx.vram) == round(40.0 / 1024, 2), idx
+    assert _num(idx.ram) is None, idx
+    parent = row_named(all_rows, "KV CACHE")
+    assert _num(parent.total) == round(140.0 / 1024, 2), parent
+    assert _num(parent.ram) == round(100.0 / 1024, 2), parent
+    assert _num(parent.vram) == round(40.0 / 1024, 2), parent
+
+
+def test_the_indexer_record_reads_without_its_type_field():
+    """The indexer record before its `, type =` field still names the row.
+
+    The record's cells are optional at its tail: a log that states the cells
+    alone names the next cache as the indexer just the same, and the row's
+    quants come from that cache's own `size =` record.
+    """
+    shard = make_gguf(tmp("idxnotype.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = make_log_lines(tmp("idxnotype.log"), [
+        LOAD_PASS_MMAP,
+        'operator(): creating indexer KV cache, size = 250112 cells',
+        'llama_kv_cache: size =  40.00 MiB ( 250112 cells,  1 layers,  1/1 seqs),'
+        ' K (q4_0): 40.00 MiB, V (q4_0):  0.00 MiB',
+        MODEL_LOADED,
+    ])
+    all_rows, _roots = rows_for(log, [shard])
+    assert row_named(all_rows, "Indexer (1 Layers, 250K: q4_0)").total is not None
+    assert not any(r.name.strip().startswith("1 Layers") for r in all_rows), all_rows
+
+
+def test_the_plain_buffer_needle_does_not_swallow_the_mapped_record():
+    """The mapped record is read once, by its own needle.
+
+    It also matches the plain `KV buffer size` needle's shape, and a plain match
+    would place those pinned bytes on the device the plain needle's label reads
+    as - VRAM beside the RAM the same record places. With the `_Mapped` label
+    excluded from the plain needle, the bytes print once, in RAM.
+    """
+    shard = make_gguf(tmp("swallowmap.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = make_log_lines(tmp("swallowmap.log"), [
+        LOAD_PASS_MMAP,
+        'llama_kv_cache: CUDA0_Mapped KV buffer size =  100.00 MiB'
+        ' (1 per-layer pinned host buffers, 0 MiB VRAM)',
+        'llama_kv_cache: size = 100.00 MiB ( 100 cells,  1 layers,  1/1 seqs),'
+        ' K (q4_0): 50.00 MiB, V (q4_0): 50.00 MiB',
+        MODEL_LOADED,
+    ])
+    all_rows, _roots = rows_for(log, [shard])
+    parent = row_named(all_rows, "KV CACHE")
+    assert _num(parent.ram) == round(100.0 / 1024, 2), parent
+    assert _num(parent.vram) is None, parent
+    assert _num(parent.total) == round(100.0 / 1024, 2), parent
+
+
+def test_a_draft_contexts_mapped_record_is_the_drafts():
+    """A draft context's mapped record is the draft's, tagged by context.
+
+    The draft's pinned buffers land in the draft's own instance row beside the
+    target's, and the parent sums both - one context's zero-copy buffers never
+    stand for another's.
+    """
+    shard = make_gguf(tmp("draftmap.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = make_log_lines(tmp("draftmap.log"), [
+        LOAD_PASS_MMAP,
+        'llama_kv_cache: CUDA0_Mapped KV buffer size =  100.00 MiB'
+        ' (1 per-layer pinned host buffers, 0 MiB VRAM)',
+        'llama_kv_cache: size = 100.00 MiB ( 100 cells,  1 layers,  1/1 seqs),'
+        ' K (q4_0): 50.00 MiB, V (q4_0): 50.00 MiB',
+        "common_speculative_init_result: creating MTP draft context"
+        " against the target model '/m.gguf'",
+        'llama_kv_cache: CUDA0_Mapped KV buffer size =   20.00 MiB'
+        ' (1 per-layer pinned host buffers, 0 MiB VRAM)',
+        'llama_kv_cache: size =  20.00 MiB (  40 cells,  1 layers,  1/1 seqs),'
+        ' K (f16): 10.00 MiB, V (f16): 10.00 MiB',
+        MODEL_LOADED,
+    ])
+    all_rows, _roots = rows_for(log, [shard])
+    parent = row_named(all_rows, "KV CACHE")
+    assert _num(parent.ram) == round(120.0 / 1024, 2), parent
+    assert _num(parent.vram) is None, parent
+
+
+def test_a_mapped_record_stating_device_bytes_is_left_unread():
+    """A mapped record that states device bytes is not read into a column.
+
+    The needle reads the pinned host buffers while the record states `0 MiB
+    VRAM`. A record stating device bytes there is a split one figure cannot
+    place, so the needle declines it and the cache's row falls back to its
+    `size =` figure and its own `dev = ` labels - a miss that prints the cache's
+    own record, never a wrong column holding the record's bytes twice.
+    """
+    shard = make_gguf(tmp("mapdev.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = make_log_lines(tmp("mapdev.log"), [
+        LOAD_PASS_MMAP,
+        'llama_kv_cache: layer 0: dev = CUDA0_Mapped',
+        'llama_kv_cache: CUDA0_Mapped KV buffer size =  500.00 MiB'
+        ' (1 per-layer pinned host buffers, 200.00 MiB VRAM)',
+        'llama_kv_cache: size = 100.00 MiB ( 100 cells,  1 layers,  1/1 seqs),'
+        ' K (q4_0): 50.00 MiB, V (q4_0): 50.00 MiB',
+        MODEL_LOADED,
+    ], levels=["info", "debug", "info", "info", "info"])
+    all_rows, _roots = rows_for(log, [shard])
+    parent = row_named(all_rows, "KV CACHE")
+    assert _num(parent.total) == round(100.0 / 1024, 2), parent
+    assert _num(parent.ram) == round(100.0 / 1024, 2), parent
+    assert _num(parent.vram) is None, parent
+
+
+def test_the_mapped_fallback_warning_adds_no_row():
+    """A backend that cannot do zero-copy maps stays on the device.
+
+    `backend device CUDA0 does not support zero-copy mapped KV buffers; falling
+    back to device VRAM` states no buffer of its own: the layer records place
+    the cache in VRAM and no row appears for the fallback.
+    """
+    shard = make_gguf(tmp("mapfall.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = make_log_lines(tmp("mapfall.log"), [
+        LOAD_PASS_MMAP,
+        'llama_kv_cache: backend device CUDA0 does not support zero-copy mapped'
+        ' KV buffers; falling back to device VRAM',
+        'llama_kv_cache: layer 0: dev = CUDA0',
+        'llama_kv_cache:      CUDA0 KV buffer size =  100.00 MiB',
+        'llama_kv_cache: size = 100.00 MiB ( 100 cells,  1 layers,  1/1 seqs),'
+        ' K (q4_0): 50.00 MiB, V (q4_0): 50.00 MiB',
+        MODEL_LOADED,
+    ], levels=["info", "warning", "debug", "info", "info", "info"])
+    all_rows, _roots = rows_for(log, [shard])
+    parent = row_named(all_rows, "KV CACHE")
+    assert _num(parent.vram) == round(100.0 / 1024, 2), parent
+    assert _num(parent.ram) is None, parent
+    assert len([r for r in all_rows if r.name not in _roots and "Layers" in r.name]) == 1
+
+
+def test_a_cache_whose_labels_disagree_states_no_column():
+    """Layer records naming two columns leave every placement cell a dash.
+
+    One cache whose layer records name a mapped buffer and a device cannot print
+    one placement column - its bytes are in both - so the row sums them in Total
+    and dashes every column, and its Source cell says the placement is mixed.
+    """
+    shard = make_gguf(tmp("mixedkv.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = make_log_lines(tmp("mixedkv.log"), [
+        LOAD_PASS_MMAP,
+        'llama_kv_cache: layer 0: dev = CUDA0_Mapped',
+        'llama_kv_cache: layer 1: dev = CUDA0',
+        'llama_kv_cache: size = 100.00 MiB ( 100 cells,  2 layers,  1/1 seqs),'
+        ' K (q4_0): 50.00 MiB, V (q4_0): 50.00 MiB',
+        MODEL_LOADED,
+    ], levels=["info", "debug", "debug", "info", "info"])
+    all_rows, _roots = rows_for(log, [shard])
+    parent = row_named(all_rows, "KV CACHE")
+    assert _num(parent.total) == round(100.0 / 1024, 2), parent
+    for cell in (parent.vram, parent.ram, parent.disk):
+        assert _num(cell) is None, ("two columns: no cell claims one", parent)
+    inst = next(r for r in all_rows if "Layers" in r.name and not r.name.startswith("KV"))
+    assert inst.source == "log (mixed placement)", inst
+
+
+def test_quoted_mapped_kv_chatter_is_not_parsed():
+    """A quoted mapped record and a quoted offload flag are not those records.
+
+    A verbose log quotes the server's own flags hundreds of times inside prompt
+    text the model echoed, and the needles are anchored at the msg start like
+    every other: an indented copy of the mapped record stays off the table, and
+    so does the `--kv-offload-sparse` chatter beside it.
+    """
+    shard = make_gguf(tmp("noisemap.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = tmp("noisemap.log")
+    with open(log, "w") as f:
+        f.write(rec(LOAD_PASS_MMAP))
+        f.write(rec('  llama_kv_cache: CUDA0_Mapped KV buffer size = 9999.00 MiB'
+                    ' (10 per-layer pinned host buffers, 0 MiB VRAM)', level="debug"))
+        f.write(rec('  server: --kv-offload-sparse is on, mapped KV buffers pinned',
+                    level="debug"))
+        f.write(rec('  operator(): creating indexer KV cache, size = 250112 cells,'
+                    ' type = q4_0', level="debug"))
+        f.write(rec('llama_kv_cache: size = 100.00 MiB ( 100 cells,  1 layers,'
+                    '  1/1 seqs), K (q4_0): 50.00 MiB, V (q4_0): 50.00 MiB'))
+        f.write(rec(MODEL_LOADED))
+    out = run_budget(log, [shard])
+    assert "9999" not in out and "Indexer" not in out, out
+
+
 def test_quoted_mmap_kv_is_not_parsed():
     """A quoted mmap record is not that record.
 
@@ -1358,10 +1610,7 @@ def test_dashes_not_zeros():
     """A value with no source prints a labelled dash, and no row at all if
     the whole line item has no source."""
     facts = base_facts()
-    facts["kv_rows"] = [{"layers": 1, "k_quant": "f16", "v_quant": "f16",
-                        "size": 100.0, "v_mib": 0.0, "seqs": "1/1", "cells": 100000}]
-    facts["kv_mib"] = 100.0
-    facts["kv_place"] = None
+    facts["kv_rows"] = [kv_row(100.0)]
     all_rows, _roots = ll.build_rows(facts)
     names = {r.name.strip() for r in all_rows}
     assert "MoE CACHE" not in names, sorted(names)  # the log never printed a MoE cache line
@@ -1495,12 +1744,7 @@ def test_rows_with_sub_rows_state_no_source():
      `TOTAL` row is not a category either, so it prints no Source cell at all.
     """
     facts = base_facts()
-    facts["kv_rows"] = [{"layers": 1, "k_quant": "f16", "v_quant": "f16",
-                         "size": 100.0, "v_mib": 0.0, "seqs": "1/1", "cells": 100000},
-                        {"layers": 1, "k_quant": "f16", "v_quant": "f16",
-                         "size": 50.0, "v_mib": 0.0, "seqs": "1/1", "cells": 100000}]
-    facts["kv_mib"] = 150.0
-    facts["kv_place"] = None
+    facts["kv_rows"] = [kv_row(100.0), kv_row(50.0)]
     all_rows, root_rows = ll.build_rows(facts)
     assert row_named(all_rows, "KV CACHE").source == ""
     assert row_named(all_rows, "TENSORS").source == ""
@@ -1573,6 +1817,13 @@ def test_row_titles_spell_their_level():
     all_rows, root_rows = ll.build_rows(facts)
     assert any(r.name == "COMPUTE BUFFER" for r in root_rows)
     check_rows(all_rows, root_rows, "a runtime block folded to the fit row")
+    # the indexer cache's own name, at the child level as it prints and as a
+    # promoted root would spell it
+    facts = base_facts()
+    facts["kv_rows"] = [kv_row(100.0, place="device", indexer=True)]
+    all_rows, root_rows = ll.build_rows(facts)
+    check_rows(all_rows, root_rows, "an indexer KV instance row")
+    assert ll.as_root("Indexer (1 Layers, 250K: q4_0)") == "INDEXER (1 Layers, 250K: q4_0)"
     logs_dir, names = available_logs()
     if not names:
         raise Skip("no log in the logs directory (%s) to walk" % logs_dir)
@@ -2124,10 +2375,8 @@ def test_build_table_from_facts():
                                 "disk_bytes": 500_000_000}},
         "tensors": {"total": 1_000_000_000, "dev": 500_000_000, "host": 0,
                    "disk": 500_000_000, "count": 10},
-        "kv_rows": [{"layers": 32, "k_quant": "q8_0", "v_quant": "q4_0",
-                    "size": 100.0, "v_mib": 50.0, "seqs": "1/1", "cells": 100000}],
-        "kv_mib": 100.0, "kv_place": "device",
-        "kv_mmap": False, "kv_mmap_rows": [],
+        "kv_rows": [kv_row(100.0, dev=100.0, layers=32, k_quant="q8_0",
+                           v_quant="q4_0", v_mib=50.0)],
         "rotation": [],
         "rot_mib": 0.0,
         "recur_mib": 50.0, "recur_place": "device", "rs_rows": [],
@@ -2463,10 +2712,7 @@ def test_every_rows_total_equals_vram_plus_ram_plus_disk():
     }
     facts["tensors"] = {"total": 3 * GiB, "dev": GiB, "host": GiB,
                        "disk": GiB, "count": 3}
-    facts["kv_rows"] = [{"layers": 1, "k_quant": "f16", "v_quant": "f16",
-                         "size": 1000.0, "v_mib": 0.0, "seqs": "1/1", "cells": 100000}]
-    facts["kv_mib"] = 1000.0
-    facts["kv_place"] = "device"
+    facts["kv_rows"] = [kv_row(1000.0, place="device")]
     facts["rot_mib"] = 0.0
     facts["recur_mib"] = 500.0
     facts["recur_place"] = "host"
@@ -2650,8 +2896,7 @@ def _sort_facts(kv_place, kv_mib=409.6):
     }
     f["tensors"] = {"total": 805306368, "dev": 268435456,    # 0.25 GiB VRAM
                     "host": 268435456, "disk": 0, "count": 2}  # 0.25 GiB RAM
-    f["kv_mib"] = kv_mib            # 409.6 MiB = 0.40 GiB
-    f["kv_place"] = kv_place
+    f["kv_rows"] = [kv_row(kv_mib, place=kv_place)]   # 409.6 MiB = 0.40 GiB
     return f
 
 
@@ -2662,9 +2907,10 @@ def test_sort_vram_orders_root_rows():
     all_rows, _roots = ll.build_rows(_sort_facts("device"), "vram")
     assert _root_names(all_rows) == ["KV CACHE", "TENSORS"]
     kids = [r.name for r in all_rows if r.name.startswith("  ")]
-    # The children rank by VRAM too: Attention's 0.25 GiB above Embeddings's
-    # dash - the built Total order (Embeddings first) does not stand.
-    assert kids == ["  Attention", "  Embeddings"], kids
+    # The children rank by VRAM too: the KV row's 0.40 GiB above Attention's
+    # 0.25 GiB above Embeddings's dash - the built Total order (Embeddings
+    # first) does not stand.
+    assert kids == ["  1 Layers (100K: f16)", "  Attention", "  Embeddings"], kids
 
 
 def test_sort_name_orders_rows_alphabetically():
@@ -2675,7 +2921,8 @@ def test_sort_name_orders_rows_alphabetically():
     all_rows, _roots = ll.build_rows(_sort_facts("device"), "name")
     assert _root_names(all_rows) == ["KV CACHE", "TENSORS"]
     kids = [r.name for r in all_rows if r.name.startswith("  ")]
-    assert kids == ["  Attention", "  Embeddings"], kids
+    # `1` sorts before `A`, so the KV instance row leads the children alike
+    assert kids == ["  1 Layers (100K: f16)", "  Attention", "  Embeddings"], kids
     assert all_rows[-1].name == "TOTAL"
 
 
@@ -2698,8 +2945,7 @@ def test_sort_disk_sinks_dash_rows():
                                       "disk_bytes": 268435456}}
     f["tensors"] = {"total": 536870912, "dev": 0, "host": 0,
                     "disk": 268435456, "count": 1}
-    f["kv_mib"] = 1024.0        # 1.00 GiB
-    f["kv_place"] = None        # every placement cell a dash
+    f["kv_rows"] = [kv_row(1024.0)]        # 1.00 GiB, every placement cell a dash
     default, _ = ll.build_rows(f)
     assert _root_names(default) == ["KV CACHE", "TENSORS"]
     disk, _ = ll.build_rows(f, "disk")
@@ -2715,8 +2961,9 @@ def test_default_sort_is_the_vram_order():
     default, _ = ll.build_rows(f)
     explicit, _ = ll.build_rows(f, "vram")
     assert [r.name for r in default] == [r.name for r in explicit]
-    assert [r.name for r in default] == ["KV CACHE", "TENSORS", "  Attention",
-                                         "  Embeddings", "TOTAL"]
+    assert [r.name for r in default] == ["KV CACHE", "  1 Layers (100K: f16)",
+                                         "TENSORS", "  Attention", "  Embeddings",
+                                         "TOTAL"]
 
 
 def test_default_sort_ranks_children_too():
@@ -2747,8 +2994,7 @@ def test_sort_total_tie_break_keeps_the_exact_order():
                                       "disk_bytes": 0}}
     f["tensors"] = {"total": 536870912, "dev": 0, "host": 0, "disk": 0,
                     "count": 1}          # 0.50 GiB exactly
-    f["kv_mib"] = 512.4                  # 0.500390625 GiB, rounds to "0.50"
-    f["kv_place"] = None
+    f["kv_rows"] = [kv_row(512.4)]   # 0.500390625 GiB, rounds to "0.50"
     all_rows, _roots = ll.build_rows(f, "total")
     assert row_named(all_rows, "KV CACHE").total == "0.50"
     assert row_named(all_rows, "TENSORS").total == "0.50"
@@ -2807,10 +3053,12 @@ def test_sort_flag_reorders_the_cli_frame():
     log = make_log_lines(tmp("sortcli.log"), [
         LOAD_PASS_MMAP,
         "load_tensors: layer 0 assigned to device CUDA0",
-        'llama_kv_cache: size = 400.00 MiB ( 100 cells,  1 layers,  1/1 seqs),'
-        ' K (q8_0): 200.00 MiB, V (q8_0): 200.00 MiB',
+        # the cache's own records print before its size line, as they do in a
+        # real log: the per-layer device record, then the buffer record
         'llama_kv_cache: layer 0: dev = CUDA0',
         'llama_kv_cache:      CUDA0 KV buffer size =  386.40 MiB',
+        'llama_kv_cache: size = 400.00 MiB ( 100 cells,  1 layers,  1/1 seqs),'
+        ' K (q8_0): 200.00 MiB, V (q8_0): 200.00 MiB',
         MODEL_LOADED,
     ])
 
