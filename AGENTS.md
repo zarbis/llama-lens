@@ -195,30 +195,17 @@ sized for the worst case.
   (`test_the_mmap_kv_record_splits_device_and_disk`,
   `test_a_draft_contexts_mmap_record_is_the_drafts`,
   `test_kv_without_mmap_keeps_its_size_total`)
-- `llama_kv_cache: <buf>_Mapped KV buffer size = <MiB> (<N> per-layer pinned
-  host buffers, 0 MiB VRAM)` is the zero-copy mapped cache (`offload_mapped`,
-  `ggml_backend_cuda_mapped_buffer_type`): those bytes are `cudaHostAlloc`'d
-  pinned host RAM, so that instance row prints in RAM — `place_of` sends any
-  `_Mapped` label there, where `CPU_Mapped` sends file pages to DISK. The record
-  states bytes only when it states some: a `0.00 MiB` record places without
-  sizing and the row keeps the `size =` figure; a record stating device bytes in
-  that tail is left unread, and the row falls back to its `size =` figure and its
-  own per-layer `dev = ` labels — the DEBUG records, so a log level without them
-  leaves the row a total and three dashes. `operator(): creating indexer KV
-  cache, size = <N> cells[, type = <q>]` names the cache that follows it — K
-  only, `-cti`'s own — so that instance row prints `Indexer (...)` beside the
+- `llama_kv_cache: <buf> KV buffer size = <MiB>` states the cache's own buffer;
+  the file-backed record above keeps its own needle, so the plain needle excludes
+  the `mmap` label and never counts the file's bytes twice.
+  `operator(): creating indexer KV cache, size = <N> cells` names the cache that
+  follows it — K only — so that instance row prints `Indexer (...)` beside the
   main cache's row; its bytes are already counted, so the record changes the
-  name, not the total. `backend device <buf> does not support zero-copy mapped KV
-  buffers; falling back to device VRAM` states no buffer of its own: no row, and
-  the layer records place the cache in VRAM. The CUDA-side `mapped KV prefill
-  splitting macro-group …` scratch is runtime, after `model loaded`: stays grey.
-  (`test_place_of_reads_the_mapped_buffer_types`,
-  `test_the_mapped_record_puts_the_cache_in_ram`,
-  `test_the_indexer_record_reads_without_its_type_field`,
-  `test_the_plain_buffer_needle_does_not_swallow_the_mapped_record`,
-  `test_a_mapped_record_stating_device_bytes_is_left_unread`,
-  `test_the_mapped_fallback_warning_adds_no_row`,
-  `test_a_cache_whose_labels_disagree_states_no_column`)
+  name, not the total. A cache whose per-layer `dev = ` labels name two columns
+  prints every placement cell as a dash and its Source as `log (mixed placement)`.
+  (`test_the_indexer_record_names_the_next_cache`,
+  `test_a_cache_whose_labels_disagree_states_no_column`,
+  `test_place_of_reads_the_buffer_types`)
 - `h_nextn_dev_alloc: <buf> h_nextn buffer size = <MiB>` is the
   `Nextn Buffer (h_nextn)` row. It sits under `RUNTIME`, not beside
   `RECURRENT STATE`: a recurrent state is model state — sized from the GGUF's

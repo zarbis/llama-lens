@@ -15,11 +15,10 @@ trailing Source column; a value with no source is a labelled dash, never a guess
 A KV CACHE instance row's bytes come from the records that state them: a
 `<buf> KV buffer size` record's MiB beside the file-backed record's, which
 splits LLAMA_KV_MMAP_DIR's mapped sparse file into DISK as the CPU_Mapped rule
-counts file pages, and the `CUDA0_Mapped KV buffer size` record's zero-copy
-pinned host buffers into RAM. A cache whose records state no bytes - a mapped
-cache's `0.00 MiB` record - keeps its `size =` figure and takes the placement
-of that cache's own labels. The `operator(): creating indexer KV cache` record
-names the cache that follows it as the K-only indexer, so its row says so.
+counts file pages. A cache whose records state no bytes keeps its `size =`
+figure and takes the placement of that cache's own labels. The `operator():
+creating indexer KV cache` record names the cache that follows it as the K-only
+indexer, so its row says so.
 
 Usage:
     python3 llama_lens.py [--color on|off] [--header on|off] [--footer on|off]
@@ -500,20 +499,14 @@ def place_of(label: str) -> str:
 
     `CPU_Mapped` is the mmap'd buffer type (load_mode = mmap): those bytes are
     the file's pages, counted as DISK here and measured live by the
-    residency panel. A buffer type whose name ends in `_Mapped` - `CUDA0_Mapped`,
-    `HIP0_Mapped`, `MUSA0_Mapped` - is the zero-copy mapped KV buffer
-    (`ggml_backend_cuda_mapped_buffer_type`): `cudaHostAlloc`'d pinned host RAM
-    the device reads without a copy, so those bytes are host. CUDA_Host / CPU are
-    allocated host memory; anything else naming a backend (CUDA0, MPS0, ...) is
-    a device.
+    residency panel. CUDA_Host / CPU are allocated host memory; anything else
+    naming a backend (CUDA0, MPS0, ...) is a device.
     """
     if label is None:
         return None
     lab = label.strip()
     if lab == MAPPED_BUFT:
         return "disk"
-    if lab.endswith("_Mapped"):
-        return "host"
     if lab in ("CPU", "CUDA_Host", "HOST", "Host", "SYS"):
         return "host"
     return "device"
@@ -594,25 +587,14 @@ RE_KV = re.compile(
     r"^llama_kv_cache: size =\s+([\d.]+) MiB \(\s*(\d+) cells,\s+(\d+) layers,\s+([\d/]+) seqs\), "
     r"K \((\w+)\):\s+([\d.]+) MiB, V \((\w+)\):\s+([\d.]+) MiB")
 # The indexer cache's own record (src/llama-memory-hybrid-idx.cpp): the cache
-# it names is the NEXT `size =` record - K only, `-cti`'s own - so this needle
-# reads the row's NAME and nothing else: the cache's cells, quants and bytes are
-# that record's own figures, and a `type =` field that disagrees with them is
-# the record's name, not a second figure. The pre-PR shape has no `, type =`.
-RE_KVINDEXER = re.compile(
-    r"^operator\(\): creating indexer KV cache, size =\s+\d+ cells(?:, type = \w+)?\s*$")
-# The plain-buffer needle must not swallow the file-backed record below nor the
-# zero-copy mapped one: those have their own needles, and a plain match would
-# count their bytes as a device buffer beside the row that already carries them.
-# The mapped needle reads the record's pinned host buffers and its label. Its
-# tail is matched only while it states `0 MiB VRAM`: a record that states device
-# bytes there is a split this row cannot place from one figure, so the needle
-# declines it and the cache's row falls back to its `size =` figure and its own
-# `dev = ` labels - a stated miss, never a wrong column.
-RE_KVMAPPED = re.compile(
-    r"^llama_kv_cache:\s+(\S+_Mapped) KV buffer size =\s+([\d.]+) MiB"
-    r"(?: \(\d+ per-layer pinned host buffers, 0(?:\.0+)? MiB VRAM\))?\s*$")
-RE_KVBUFFER = re.compile(
-    r"^llama_kv_cache:\s+(?!(?:mmap|\S+_Mapped)\s)(\S+) KV buffer size =\s+([\d.]+) MiB")
+# it names is the NEXT `size =` record, so this needle reads the row's NAME and
+# nothing else - the cache's cells, quants and bytes are that record's own
+# figures.
+RE_KVINDEXER = re.compile(r"^operator\(\): creating indexer KV cache, size =\s+\d+ cells\s*$")
+# The plain-buffer needle must not swallow the file-backed record below: that
+# record has its own needle, and a plain match would count the file's bytes as
+# a device buffer beside the row that already carries them.
+RE_KVBUFFER = re.compile(r"^llama_kv_cache:\s+(?!mmap\s)(\S+) KV buffer size =\s+([\d.]+) MiB")
 RE_KVDEV = re.compile(r"^llama_kv_cache: layer\s+\d+: dev = (\S+)")
 # LLAMA_KV_MMAP_DIR (src/llama-kv-cache.cpp): the K/V of the QSA layers sit in
 # a sparse, unlinked file in <dir>, mapped to host memory and used as a CPU
@@ -1026,15 +1008,9 @@ def _h_kvidx(m, b, w):
     b["kv_seq"].append(("idx", b["ctx"]))
 
 
-def _h_kvmapped(m, b, w):
-    # the zero-copy mapped cache's own buffer record: it places by its label,
-    # and states bytes only when it states some - 0.00 MiB places, never sizes.
-    b["kv_seq"].append(("mapped", b["ctx"], m.group(1), float(m.group(2))))
-
-
 def _h_kvdev(m, b, w):
     # tagged by context: one cache's labels are that cache's, never the pass' -
-    # a mapped main cache and a device indexer print side by side, so a pass-wide
+    # a file-backed cache and a device cache print side by side, so a pass-wide
     # label count cannot place either row.
     b["kv_seq"].append(("dev", b["ctx"], m.group(1)))
 
@@ -1172,7 +1148,6 @@ _RECORDS: tuple[tuple["re.Pattern", str, Callable], ...] = (
     (RE_MTMD_NT, "pass", _h_mtmd_nt),
     (RE_KV, "pass", _h_kv),
     (RE_KVINDEXER, "pass", _h_kvidx),
-    (RE_KVMAPPED, "pass", _h_kvmapped),
     (RE_KVBUFFER, "pass", _h_kvbuffer),
     (RE_KVMMAP, "pass", _h_kvmmapp),
     (RE_KVDEV, "pass", _h_kvdev),
@@ -1892,13 +1867,14 @@ def _kv_instances(chosen: dict) -> list:
     context, so one context's records never pair with another's. Each row
     carries the `size =` record's fields beside the split those records state:
     a buffer record's bytes go to the column its own label places
-    (`place_of`), the file-backed record's to DISK, and a `0.00 MiB` mapped
-    record places without sizing. When the records state no bytes at all, the
-    row keeps the `size =` figure and takes the placement of that cache's own
-    labels - one column when they agree, no column when they do not. A record
-    that arrives with no `size =` record after it - a load cut short, a trial
-    that never printed its cache - is not read into any row: the row counts only
-    the caches the log states, as the fit block counts its unread rows.
+    (`place_of`), the file-backed record's to DISK, and a record stating
+    `0.00 MiB` places without sizing. When the records state no bytes at all,
+    the row keeps the `size =` figure and takes the placement of that cache's
+    own labels - one column when they agree, no column when they do not. A
+    record that arrives with no `size =` record after it - a load cut short, a
+    trial that never printed its cache - is not read into any row: the row
+    counts only the caches the log states, as the fit block counts its unread
+    rows.
     """
     by_ctx: dict = {}
     for e in chosen.get("kv_seq") or []:
@@ -1908,7 +1884,7 @@ def _kv_instances(chosen: dict) -> list:
         pend, labels, disk, indexer = [], [], 0.0, False
         for e in by_ctx[_ctx]:
             kind = e[0]
-            if kind in ("buf", "mapped"):
+            if kind == "buf":
                 pend.append((e[2], e[3]))
                 labels.append(e[2])
             elif kind == "mmap":
@@ -2715,7 +2691,7 @@ def _kv_block(facts):
     Each instance's bytes come from the records that state them - a buffer
     record's MiB in the column its label places, the file-backed record's in
     DISK - or from its own `size =` figure when those records state none, which
-    a `0.00 MiB` mapped record does. The parent sums the cache rows in bytes, so
+    a `0.00 MiB` record does. The parent sums the cache rows in bytes, so
     it can print a cent above or below them, and it states no Source: those are
     the children's cells. The `Rotation Buffers` row is its own line item - its
     matrices are allocated beside the cache, not by it - so a reader adding the

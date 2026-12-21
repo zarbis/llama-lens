@@ -1321,68 +1321,20 @@ def test_kv_without_mmap_keeps_its_size_total():
     assert not any(r.name.strip().startswith("mmap KV") for r in all_rows)
 
 
-def test_place_of_reads_the_mapped_buffer_types():
-    """A `_Mapped` buffer type is pinned host RAM; `CPU_Mapped` is file pages.
-
-    The zero-copy mapped KV buffer (`ggml_backend_cuda_mapped_buffer_type`) is
-    `cudaHostAlloc`'d pinned host RAM the device reads without a copy, and the
-    record says `0 MiB VRAM` beside it, so those bytes are RAM - while
-    `CPU_Mapped` is the mmap'd sparse file, whose pages count as DISK.
-    """
+def test_place_of_reads_the_buffer_types():
+    """A buffer type's name says its column: `CPU_Mapped` file pages, a host
+    name host memory, a backend name the device."""
     assert ll.place_of("CPU_Mapped") == "disk"
-    assert ll.place_of("CUDA0_Mapped") == "host"
-    assert ll.place_of("HIP0_Mapped") == "host"
-    assert ll.place_of("MUSA0_Mapped") == "host"
     assert ll.place_of("CUDA_Host") == "host"
     assert ll.place_of("CUDA0") == "device"
 
 
-def test_the_mapped_record_puts_the_cache_in_ram():
-    """The zero-copy mapped cache's bytes are RAM, and its indexer sits beside
-    it in VRAM.
+def test_the_indexer_record_names_the_next_cache():
+    """The indexer record names the row from its cell count alone.
 
-    `CUDA0_Mapped KV buffer size` states the pinned host buffers' MiB, so that
-    cache's row prints in the RAM column; the `operator(): creating indexer KV
-    cache` record names the cache that follows it - the K-only `-cti` cache,
-    whose own records place it on the device - and says so in the row's name.
-    Bytes are already counted in the `size =` figure, so the indexer record
-    changes the name, not the total.
-    """
-    shard = make_gguf(tmp("mappedkv.gguf"),
-                      [("token_embd.weight", (4096, 256), I8, 0)])
-    log = make_log_lines(tmp("mappedkv.log"), [
-        LOAD_PASS_MMAP,
-        'llama_kv_cache: layer 0: dev = CUDA0_Mapped',
-        'llama_kv_cache: CUDA0_Mapped KV buffer size =  100.00 MiB'
-        ' (1 per-layer pinned host buffers, 0 MiB VRAM)',
-        'llama_kv_cache: size = 100.00 MiB ( 100000 cells,  1 layers,  1/1 seqs),'
-        ' K (q4_0): 50.00 MiB, V (q4_0): 50.00 MiB',
-        'operator(): creating indexer KV cache, size = 250112 cells, type = q4_0',
-        'llama_kv_cache: layer 0: dev = CUDA0',
-        'llama_kv_cache:      CUDA0 KV buffer size =  40.00 MiB',
-        'llama_kv_cache: size =  40.00 MiB ( 250112 cells,  1 layers,  1/1 seqs),'
-        ' K (q4_0): 40.00 MiB, V (q4_0):  0.00 MiB',
-        MODEL_LOADED,
-    ])
-    all_rows, _roots = rows_for(log, [shard])
-    main = row_named(all_rows, "1 Layers (100K: q4_0/q4_0)")
-    idx = row_named(all_rows, "Indexer (1 Layers, 250K: q4_0)")
-    assert _num(main.ram) == round(100.0 / 1024, 2), main
-    assert _num(main.vram) is None, main
-    assert _num(idx.vram) == round(40.0 / 1024, 2), idx
-    assert _num(idx.ram) is None, idx
-    parent = row_named(all_rows, "KV CACHE")
-    assert _num(parent.total) == round(140.0 / 1024, 2), parent
-    assert _num(parent.ram) == round(100.0 / 1024, 2), parent
-    assert _num(parent.vram) == round(40.0 / 1024, 2), parent
-
-
-def test_the_indexer_record_reads_without_its_type_field():
-    """The indexer record before its `, type =` field still names the row.
-
-    The record's cells are optional at its tail: a log that states the cells
-    alone names the next cache as the indexer just the same, and the row's
-    quants come from that cache's own `size =` record.
+    The cache the record names is the NEXT `size =` record, and the row's quants
+    come from that cache's own figures: the indexer needle reads the name and
+    nothing else.
     """
     shard = make_gguf(tmp("idxnotype.gguf"),
                       [("token_embd.weight", (4096, 256), I8, 0)])
@@ -1398,117 +1350,10 @@ def test_the_indexer_record_reads_without_its_type_field():
     assert not any(r.name.strip().startswith("1 Layers") for r in all_rows), all_rows
 
 
-def test_the_plain_buffer_needle_does_not_swallow_the_mapped_record():
-    """The mapped record is read once, by its own needle.
-
-    It also matches the plain `KV buffer size` needle's shape, and a plain match
-    would place those pinned bytes on the device the plain needle's label reads
-    as - VRAM beside the RAM the same record places. With the `_Mapped` label
-    excluded from the plain needle, the bytes print once, in RAM.
-    """
-    shard = make_gguf(tmp("swallowmap.gguf"),
-                      [("token_embd.weight", (4096, 256), I8, 0)])
-    log = make_log_lines(tmp("swallowmap.log"), [
-        LOAD_PASS_MMAP,
-        'llama_kv_cache: CUDA0_Mapped KV buffer size =  100.00 MiB'
-        ' (1 per-layer pinned host buffers, 0 MiB VRAM)',
-        'llama_kv_cache: size = 100.00 MiB ( 100 cells,  1 layers,  1/1 seqs),'
-        ' K (q4_0): 50.00 MiB, V (q4_0): 50.00 MiB',
-        MODEL_LOADED,
-    ])
-    all_rows, _roots = rows_for(log, [shard])
-    parent = row_named(all_rows, "KV CACHE")
-    assert _num(parent.ram) == round(100.0 / 1024, 2), parent
-    assert _num(parent.vram) is None, parent
-    assert _num(parent.total) == round(100.0 / 1024, 2), parent
-
-
-def test_a_draft_contexts_mapped_record_is_the_drafts():
-    """A draft context's mapped record is the draft's, tagged by context.
-
-    The draft's pinned buffers land in the draft's own instance row beside the
-    target's, and the parent sums both - one context's zero-copy buffers never
-    stand for another's.
-    """
-    shard = make_gguf(tmp("draftmap.gguf"),
-                      [("token_embd.weight", (4096, 256), I8, 0)])
-    log = make_log_lines(tmp("draftmap.log"), [
-        LOAD_PASS_MMAP,
-        'llama_kv_cache: CUDA0_Mapped KV buffer size =  100.00 MiB'
-        ' (1 per-layer pinned host buffers, 0 MiB VRAM)',
-        'llama_kv_cache: size = 100.00 MiB ( 100 cells,  1 layers,  1/1 seqs),'
-        ' K (q4_0): 50.00 MiB, V (q4_0): 50.00 MiB',
-        "common_speculative_init_result: creating MTP draft context"
-        " against the target model '/m.gguf'",
-        'llama_kv_cache: CUDA0_Mapped KV buffer size =   20.00 MiB'
-        ' (1 per-layer pinned host buffers, 0 MiB VRAM)',
-        'llama_kv_cache: size =  20.00 MiB (  40 cells,  1 layers,  1/1 seqs),'
-        ' K (f16): 10.00 MiB, V (f16): 10.00 MiB',
-        MODEL_LOADED,
-    ])
-    all_rows, _roots = rows_for(log, [shard])
-    parent = row_named(all_rows, "KV CACHE")
-    assert _num(parent.ram) == round(120.0 / 1024, 2), parent
-    assert _num(parent.vram) is None, parent
-
-
-def test_a_mapped_record_stating_device_bytes_is_left_unread():
-    """A mapped record that states device bytes is not read into a column.
-
-    The needle reads the pinned host buffers while the record states `0 MiB
-    VRAM`. A record stating device bytes there is a split one figure cannot
-    place, so the needle declines it and the cache's row falls back to its
-    `size =` figure and its own `dev = ` labels - a miss that prints the cache's
-    own record, never a wrong column holding the record's bytes twice.
-    """
-    shard = make_gguf(tmp("mapdev.gguf"),
-                      [("token_embd.weight", (4096, 256), I8, 0)])
-    log = make_log_lines(tmp("mapdev.log"), [
-        LOAD_PASS_MMAP,
-        'llama_kv_cache: layer 0: dev = CUDA0_Mapped',
-        'llama_kv_cache: CUDA0_Mapped KV buffer size =  500.00 MiB'
-        ' (1 per-layer pinned host buffers, 200.00 MiB VRAM)',
-        'llama_kv_cache: size = 100.00 MiB ( 100 cells,  1 layers,  1/1 seqs),'
-        ' K (q4_0): 50.00 MiB, V (q4_0): 50.00 MiB',
-        MODEL_LOADED,
-    ], levels=["info", "debug", "info", "info", "info"])
-    all_rows, _roots = rows_for(log, [shard])
-    parent = row_named(all_rows, "KV CACHE")
-    assert _num(parent.total) == round(100.0 / 1024, 2), parent
-    assert _num(parent.ram) == round(100.0 / 1024, 2), parent
-    assert _num(parent.vram) is None, parent
-
-
-def test_the_mapped_fallback_warning_adds_no_row():
-    """A backend that cannot do zero-copy maps stays on the device.
-
-    `backend device CUDA0 does not support zero-copy mapped KV buffers; falling
-    back to device VRAM` states no buffer of its own: the layer records place
-    the cache in VRAM and no row appears for the fallback.
-    """
-    shard = make_gguf(tmp("mapfall.gguf"),
-                      [("token_embd.weight", (4096, 256), I8, 0)])
-    log = make_log_lines(tmp("mapfall.log"), [
-        LOAD_PASS_MMAP,
-        'llama_kv_cache: backend device CUDA0 does not support zero-copy mapped'
-        ' KV buffers; falling back to device VRAM',
-        'llama_kv_cache: layer 0: dev = CUDA0',
-        'llama_kv_cache:      CUDA0 KV buffer size =  100.00 MiB',
-        'llama_kv_cache: size = 100.00 MiB ( 100 cells,  1 layers,  1/1 seqs),'
-        ' K (q4_0): 50.00 MiB, V (q4_0): 50.00 MiB',
-        MODEL_LOADED,
-    ], levels=["info", "warning", "debug", "info", "info", "info"])
-    all_rows, _roots = rows_for(log, [shard])
-    parent = row_named(all_rows, "KV CACHE")
-    assert _num(parent.vram) == round(100.0 / 1024, 2), parent
-    assert _num(parent.ram) is None, parent
-    assert len([r for r in all_rows if r.name not in _roots and "Layers" in r.name]) == 1
-
-
 def test_a_cache_whose_labels_disagree_states_no_column():
     """Layer records naming two columns leave every placement cell a dash.
 
-    One cache whose layer records name a mapped buffer and a device cannot print
+    One cache whose layer records name a host buffer and a device cannot print
     one placement column - its bytes are in both - so the row sums them in Total
     and dashes every column, and its Source cell says the placement is mixed.
     """
@@ -1516,7 +1361,7 @@ def test_a_cache_whose_labels_disagree_states_no_column():
                       [("token_embd.weight", (4096, 256), I8, 0)])
     log = make_log_lines(tmp("mixedkv.log"), [
         LOAD_PASS_MMAP,
-        'llama_kv_cache: layer 0: dev = CUDA0_Mapped',
+        'llama_kv_cache: layer 0: dev = CPU',
         'llama_kv_cache: layer 1: dev = CUDA0',
         'llama_kv_cache: size = 100.00 MiB ( 100 cells,  2 layers,  1/1 seqs),'
         ' K (q4_0): 50.00 MiB, V (q4_0): 50.00 MiB',
@@ -1531,30 +1376,26 @@ def test_a_cache_whose_labels_disagree_states_no_column():
     assert inst.source == "log (mixed placement)", inst
 
 
-def test_quoted_mapped_kv_chatter_is_not_parsed():
-    """A quoted mapped record and a quoted offload flag are not those records.
+def test_quoted_indexer_chatter_is_not_parsed():
+    """A quoted indexer record is not that record.
 
-    A verbose log quotes the server's own flags hundreds of times inside prompt
-    text the model echoed, and the needles are anchored at the msg start like
-    every other: an indented copy of the mapped record stays off the table, and
-    so does the `--kv-offload-sparse` chatter beside it.
+    A verbose log quotes the server's own traffic inside prompt text the model
+    echoed, and the needles are anchored at the msg start like every other: an
+    indented copy of the indexer record stays off the table, so the cache keeps
+    the plain instance name.
     """
-    shard = make_gguf(tmp("noisemap.gguf"),
+    shard = make_gguf(tmp("noiseidx.gguf"),
                       [("token_embd.weight", (4096, 256), I8, 0)])
-    log = tmp("noisemap.log")
+    log = tmp("noiseidx.log")
     with open(log, "w") as f:
         f.write(rec(LOAD_PASS_MMAP))
-        f.write(rec('  llama_kv_cache: CUDA0_Mapped KV buffer size = 9999.00 MiB'
-                    ' (10 per-layer pinned host buffers, 0 MiB VRAM)', level="debug"))
-        f.write(rec('  server: --kv-offload-sparse is on, mapped KV buffers pinned',
+        f.write(rec('  operator(): creating indexer KV cache, size = 250112 cells',
                     level="debug"))
-        f.write(rec('  operator(): creating indexer KV cache, size = 250112 cells,'
-                    ' type = q4_0', level="debug"))
         f.write(rec('llama_kv_cache: size = 100.00 MiB ( 100 cells,  1 layers,'
                     '  1/1 seqs), K (q4_0): 50.00 MiB, V (q4_0): 50.00 MiB'))
         f.write(rec(MODEL_LOADED))
     out = run_budget(log, [shard])
-    assert "9999" not in out and "Indexer" not in out, out
+    assert "Indexer" not in out, out
 
 
 def test_quoted_mmap_kv_is_not_parsed():
