@@ -267,6 +267,8 @@ def base_facts() -> gr.Facts:
 
 LOAD_PASS_MMAP = ('load_tensors: loading model tensors, this can take a while... '
                  '(load_mode = mmap)')
+LOAD_PASS_DIO = ('load_tensors: loading model tensors, this can take a while... '
+                 '(load_mode = dio)')
 LOAD_PASS_NONE = ('load_tensors: loading model tensors, this can take a while... '
                   '(load_mode = none)')
 MODEL_LOADED = 'srv  server_run_i: model loaded'
@@ -493,6 +495,119 @@ def test_dspark_draft_opens_its_own_pass():
     parent = row_named(all_rows, "RUNTIME")
     expected = round((692.63 + 265.54 + 1575.73 + 92.04) / 1024, 2)
     assert _num(parent.total) == expected, parent
+
+
+def test_dio_draft_opens_its_own_pass():
+    """A `dio` draft opens its own load pass, and both contexts' records are read.
+
+    The Muse-Glimmer run loads its target and its dflash draft as two `dio`
+    real loads, not `mmap` ones: the target's `sched_reserve` and
+    `llama_kv_cache` records sit in the second-to-last real load, the draft's
+    in the last. A merge gated on `mmap` alone never fires for `dio`, so the
+    target's 893 MiB cache and reserve leave the table and the frame reads
+    VRAM well below the live `nvidia-smi` reading.
+    """
+    shard = make_gguf(tmp("diodraft.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = tmp("diodraft.log")
+    make_log_lines(log, [
+        # pass 1: the target's real load
+        LOAD_PASS_DIO,
+        'sched_reserve:      CUDA0 compute buffer size =  546.02 MiB',
+        'sched_reserve:  CUDA_Host compute buffer size =  311.78 MiB',
+        'llama_kv_cache:      CUDA0 KV buffer size =  893.05 MiB',
+        'llama_kv_cache: size =  893.04 MiB (250112 cells,  13 layers,  1/1 seqs),'
+        ' K (q4_0):  446.52 MiB, V (q4_0):  446.52 MiB',
+        'llama_kv_cache:      CUDA0 KV buffer size =   27.44 MiB',
+        'llama_kv_cache: size =   27.42 MiB (  2560 cells,  39 layers,  1/1 seqs),'
+        ' K (q4_0):   13.71 MiB, V (q4_0):   13.71 MiB',
+        # pass 2: the draft's real load
+        LOAD_PASS_DIO,
+        'sched_reserve:      CUDA0 compute buffer size =  546.02 MiB',
+        'sched_reserve:  CUDA_Host compute buffer size =  311.78 MiB',
+        'llama_kv_cache: size =    0.00 MiB (250112 cells,   0 layers,  1/1 seqs),'
+        ' K (q4_0):    0.00 MiB, V (q4_0):    0.00 MiB',
+        'llama_kv_cache:      CUDA0 KV buffer size =   14.06 MiB',
+        'llama_kv_cache: size =   14.06 MiB (  2560 cells,   5 layers,  1/1 seqs),'
+        ' K (q4_0):    7.03 MiB, V (q4_0):    7.03 MiB',
+        MODEL_LOADED,
+    ])
+    all_rows, root_rows = rows_for(log, [shard])
+    roots = {r.name for r in root_rows}
+    # two compute buffer rows, one per context
+    model = row_named(all_rows, "Compute Buffer (model)")
+    draft = row_named(all_rows, "Compute Buffer (draft)")
+    assert _num(model.vram) == round(546.02 / 1024, 2), model
+    assert _num(model.ram) == round(311.78 / 1024, 2), model
+    assert _num(draft.vram) == round(546.02 / 1024, 2), draft
+    assert _num(draft.ram) == round(311.78 / 1024, 2), draft
+    # the target's KV records are merged in: four rows, not two
+    kv_rows = [r for r in all_rows if r.name not in roots and "Layers" in r.name]
+    assert len(kv_rows) == 4, kv_rows  # target's 2 + draft's 2
+    parent = row_named(all_rows, "KV CACHE")
+    assert _num(parent.total) == round((893.04 + 27.42 + 14.06) / 1024, 2), parent
+    assert _num(parent.vram) == round((893.04 + 27.42 + 14.06) / 1024, 2), parent
+
+
+def test_load_mode_none_draft_opens_its_own_pass():
+    """A server run with `--load-mode none` still merges two real loads.
+
+    The fit probe forces `load_mode = none` and `no_alloc`, so its
+    model buffers print 0.00 MiB - but that is not what makes it a
+    probe: a real load run with `--load-mode none` allocates, so
+    its buffers are non-zero. Gating the merge on `load_mode != none`
+    would miss both real loads here and leave the target's KV and
+    reserve out of the table.
+    """
+    shard = make_gguf(tmp("nonedraft.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = tmp("nonedraft.log")
+    make_log_lines(log, [
+        # pass 1: the fit probe (0.00 MiB buffers, not a real load)
+        LOAD_PASS_NONE,
+        'load_tensors:        CUDA0 model buffer size =     0.00 MiB',
+        'load_tensors:    CUDA_Host model buffer size =     0.00 MiB',
+        'sched_reserve:      CUDA0 compute buffer size =  546.02 MiB',
+        'sched_reserve:  CUDA_Host compute buffer size =  311.78 MiB',
+        # pass 2: the target's real load, `--load-mode none`
+        LOAD_PASS_NONE,
+        'load_tensors:        CUDA0 model buffer size =  7902.61 MiB',
+        'load_tensors:    CUDA_Host model buffer size =  2565.06 MiB',
+        'sched_reserve:      CUDA0 compute buffer size =  546.02 MiB',
+        'sched_reserve:  CUDA_Host compute buffer size =  311.78 MiB',
+        'llama_kv_cache:      CUDA0 KV buffer size =  893.05 MiB',
+        'llama_kv_cache: size =  893.04 MiB (250112 cells,  13 layers,  1/1 seqs),'
+        ' K (q4_0):  446.52 MiB, V (q4_0):  446.52 MiB',
+        'llama_kv_cache:      CUDA0 KV buffer size =   27.44 MiB',
+        'llama_kv_cache: size =   27.42 MiB (  2560 cells,  39 layers,  1/1 seqs),'
+        ' K (q4_0):   13.71 MiB, V (q4_0):   13.71 MiB',
+        # pass 3: the draft's real load, `--load-mode none`
+        LOAD_PASS_NONE,
+        'load_tensors:        CUDA0 model buffer size =  1556.95 MiB',
+        'sched_reserve:      CUDA0 compute buffer size =  546.02 MiB',
+        'sched_reserve:  CUDA_Host compute buffer size =  311.78 MiB',
+        'llama_kv_cache: size =    0.00 MiB (250112 cells,   0 layers,  1/1 seqs),'
+        ' K (q4_0):    0.00 MiB, V (q4_0):    0.00 MiB',
+        'llama_kv_cache:      CUDA0 KV buffer size =   14.06 MiB',
+        'llama_kv_cache: size =   14.06 MiB (  2560 cells,   5 layers,  1/1 seqs),'
+        ' K (q4_0):    7.03 MiB, V (q4_0):    7.03 MiB',
+        MODEL_LOADED,
+    ])
+    all_rows, root_rows = rows_for(log, [shard])
+    roots = {r.name for r in root_rows}
+    # two compute buffer rows, one per context, and not the probe's
+    model = row_named(all_rows, "Compute Buffer (model)")
+    draft = row_named(all_rows, "Compute Buffer (draft)")
+    assert _num(model.vram) == round(546.02 / 1024, 2), model
+    assert _num(model.ram) == round(311.78 / 1024, 2), model
+    assert _num(draft.vram) == round(546.02 / 1024, 2), draft
+    assert _num(draft.ram) == round(311.78 / 1024, 2), draft
+    # the target's KV records are merged in: four rows, not two
+    kv_rows = [r for r in all_rows if r.name not in roots and "Layers" in r.name]
+    assert len(kv_rows) == 4, kv_rows  # target's 2 + draft's 2
+    parent = row_named(all_rows, "KV CACHE")
+    assert _num(parent.total) == round((893.04 + 27.42 + 14.06) / 1024, 2), parent
+    assert _num(parent.vram) == round((893.04 + 27.42 + 14.06) / 1024, 2), parent
 
 
 def test_a_draft_contexts_zero_state_does_not_delete_the_targets():
@@ -1160,6 +1275,50 @@ def test_last_complete_pass():
     assert "KV CACHE" in out, out
     rows = table_cells(out)
     # the cell prints two decimals, so compare with that much tolerance
+    kv_gib = num(rows["KV CACHE"], "Total GiB")
+    assert kv_gib is not None
+    assert abs(kv_gib - 100.0 / 1024) < 0.005, out
+
+
+def test_echoed_prompt_lines_do_not_create_passes():
+    """Prompt echoes of earlier log lines are not new passes.
+
+    A `Parsed message` dump prints its JSON with literal newlines, so
+    an excerpt of the load phase appears as physical lines starting
+    with a timestamp, after a separator line. Anchoring the prefix
+    alone cannot tell them from real records; the echoed timestamps
+    restart at 0.00 while the real log is already at 15.x, so the
+    non-decreasing-timestamp rule drops them. Without it, the echo's
+    `model loaded` would be chosen and its 9999 MiB KV would appear.
+    """
+    shard = make_gguf(tmp("echo.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = tmp("echo.log")
+    with open(log, "w") as f:
+        f.write("0.00.385.468 I load_tensors: loading model tensors, this can take a while... (load_mode = none)\n")
+        f.write("0.00.385.469 I llama_kv_cache: size = 100.00 MiB (100 cells, 1 layers, 1/1 seqs), K (f16): 50.00 MiB, V (f16): 50.00 MiB\n")
+        f.write("0.00.385.470 I load_tensors: loading model tensors, this can take a while... (load_mode = mmap)\n")
+        f.write("0.00.385.471 I llama_kv_cache: size = 100.00 MiB (100 cells, 1 layers, 1/1 seqs), K (f16): 50.00 MiB, V (f16): 50.00 MiB\n")
+        f.write("0.00.385.472 I srv  server_run_i: model loaded\n")
+        f.write("15.25.581.047 D slot print_timing: id  0 | task 0 | n_gen = 402\n")
+        f.write("====21550====\n")
+        f.write("0.03.743.635 I load_tensors: loading model tensors, this can take a while... (load_mode = dio)\n")
+        f.write("0.03.743.636 I llama_kv_cache: size = 9999.00 MiB (99 cells, 1 layers, 1/1 seqs), K (f16): 4999.00 MiB, V (f16): 5000.00 MiB\n")
+        f.write("0.03.743.637 I srv  server_run_i: model loaded\n")
+        f.write("15.25.582.047 D slot print_timing: id  0 | task 0 | n_gen = 762\n")
+    out = run_budget(log, [shard])
+    sel = ll.scan_log(log)
+    assert (sel["chosen_pass"], sel["pass_total"]) == (2, 2), out
+    assert "9999" not in out, out
+    # the boundary stops at the first `model loaded`, not the echo's copy:
+    # only the five load-phase lines were read, the rest of the file was not.
+    b = ll.scan_boundary(log)
+    assert b is not None and b < os.path.getsize(log), (b, os.path.getsize(log))
+    # only the five load-phase lines were parsed; `total` counts the one
+    # line just past the boundary that the stop check inspected.
+    assert sel["log"]["records"] == 5 and sel["log"]["total"] == 6, sel["log"]
+    assert sel["log"]["boundary"] == b, sel["log"]
+    rows = table_cells(out)
     kv_gib = num(rows["KV CACHE"], "Total GiB")
     assert kv_gib is not None
     assert abs(kv_gib - 100.0 / 1024) < 0.005, out
@@ -1953,18 +2112,29 @@ def test_read_only_contract():
     assert "PROT_WRITE" not in src_text
 
 
-def make_plain_log(path, msgs, levels=None):
+def make_plain_log(path, msgs, levels=None, color=False):
     """Write plain-text log lines from the given msg strings.
 
     Each line is `<timestamp> <level> <message>`, the default llama.cpp
     log format. The timestamp is a dotted decimal, the level a single
     char (I=info), and the message the source + content that the
     JSONL record's `msg` field carries.
+
+    `color=True` writes the colored shape a plain log carries when llama.cpp
+    believes it is on a terminal - `--log-file` included, since the color
+    choice is the process's, not the stream's: the timestamp carries a
+    \x1b[34m prefix and the level letter a \x1b[32m one, each closed by an
+    \x1b[0m reset, so the line opens with an escape and the bare
+    `<timestamp> <level> ` shape exists only once the codes are stripped.
     """
     levels = levels or ["I"] * len(msgs)
     with open(path, "w") as f:
         for i, (m, lvl) in enumerate(zip(msgs, levels)):
-            f.write("0.00.%03d.%03d %s %s\n" % (i, i, lvl, m))
+            if color:
+                f.write("\x1b[34m0.00.%03d.%03d\x1b[0m \x1b[32m%s \x1b[0m%s\n"
+                        % (i, i, lvl, m))
+            else:
+                f.write("0.00.%03d.%03d %s %s\n" % (i, i, lvl, m))
     return path
 
 
@@ -1984,6 +2154,44 @@ def test_plain_log_parses_the_same_facts():
     assert L["log_facts"]["load_modes"] == []
     assert L["load_passes"][0]["kv_seq"] is not None
     assert L["load_passes"][0]["recurrent"] is not None
+
+
+def test_a_colored_plain_log_parses_the_same_facts():
+    """A color-coded plain log parses the same facts as its color-free twin.
+
+    A plain log written while llama.cpp thinks it is on a terminal is
+    color-coded, and the codes wrap the timestamp: the line opens with
+    \x1b[34m, so the `<timestamp> <level> ` shape a record test wants only
+    appears once `_strip_ansi` has run. Testing that shape against the raw
+    line drops EVERY line of such a log: the frame then prints an empty
+    table - every log-sourced cell a dash, `parsed 0% of records`, exit 0 -
+    for the very format `_strip_ansi` documents. The fit block is in here
+    for the same reason: its header line carries codes, and its device
+    lines are continuation lines the block reader strips for itself.
+    """
+    msgs = [
+        'load_tensors: loading model tensors, this can take a while... (load_mode = mmap)',
+        'sched_reserve:      CUDA0 compute buffer size =  546.02 MiB',
+        'sched_reserve:  CUDA_Host compute buffer size =  311.78 MiB',
+        'llama_kv_cache: size = 100.00 MiB ( 100 cells,  1 layers,  1/1 seqs), '
+        'K (f16): 50.00 MiB, V (f16): 50.00 MiB',
+        "common_memory_breakdown_print: | memory breakdown [MiB] | total    free     self   model   context   compute    unaccounted |",
+        "common_memory_breakdown_print: |   - CUDA0 (RTX 5080)   | 15868 = 13696 + (11713 =  8089 +    3144 +     479) +       -9541 |",
+        "common_memory_breakdown_print: |   - Host               |                    540 =   265 +       0 +     275                |",
+        MODEL_LOADED,
+    ]
+    plain = make_plain_log(tmp("plain_twin.log"), msgs)
+    colored = make_plain_log(tmp("plain_colored.log"), msgs, color=True)
+    a, b = ll.scan_log(plain), ll.scan_log(colored)
+    assert b["log"]["records"] == a["log"]["records"] > 0, (a["log"], b["log"])
+    assert b["log_facts"]["model_loaded"], b["log_facts"]
+    assert b["log_facts"]["load_modes"] == ["mmap"], b["log_facts"]["load_modes"]
+    # the same chosen pass, record for record: the codes cost no fact
+    assert b["chosen_pass"] == a["chosen_pass"], (a["chosen_pass"], b["chosen_pass"])
+    assert (b["load_passes"][b["chosen_pass"]]
+            == a["load_passes"][a["chosen_pass"]]), b["load_passes"][b["chosen_pass"]]
+    assert (b["log_facts"]["fit"]["rows"] == a["log_facts"]["fit"]["rows"]
+            and len(b["log_facts"]["fit"]["rows"]) == 2), b["log_facts"]["fit"]
 
 
 def test_plain_fit_block_is_parsed():

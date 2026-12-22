@@ -772,8 +772,16 @@ def iter_records(path: str):
     the model echoed, and decoding it is pure cost - the scan boundary is
     located from raw bytes before any line is read, so such a quote cannot
     drag the parse to the file's tail.
+
+    A plain-text line joins the parse only as a record: after the ANSI codes
+    are stripped it must read `<timestamp> <level> <msg>`, and its timestamp
+    must not go backwards. That is what keeps an echoed copy of a log line -
+    a prompt dump prints its text as continuation lines, which carry no
+    prefix of their own, and a pasted log excerpt carries the whole prefix of
+    a line it is quoting - from opening a load pass the run never made.
     """
     is_json = _is_jsonl(path)
+    last_ts = None
     with open(path, "rb") as f:
         pos = 0
         while True:
@@ -792,12 +800,31 @@ def iter_records(path: str):
                     continue
                 yield d, pos
             else:
-                # strip the ANSI color codes a colored log carries,
-                # then the `<timestamp> <level> ` prefix: the patterns are
+                # Strip the ANSI codes a colored log carries BEFORE testing
+                # any shape: a colored line starts with its timestamp's
+                # \x1b[34m prefix, so the `<timestamp> <level> ` shape only
+                # exists once the escapes are gone. A color-free line is
+                # unchanged, so this decodes once per line, as it did before.
+                text = _strip_ansi(raw.decode("utf-8", "replace"))
+                # A plain-text record is `<timestamp> <level> <msg>`. A prompt
+                # echo carries a copy of an earlier log line - often prefixed
+                # by `NNNN:` or a separator - and stripping any two tokens
+                # makes such a copy read as a record, so require the
+                # timestamp+level shape. A copy that carries it in full is
+                # caught next: an echo restates a timestamp of 0.00 while the
+                # real log has run on for minutes, and a plain-text log is one
+                # run (llama.cpp opens --log-file with fopen(path, "w")), so a
+                # decreasing timestamp is an echo, never a restart.
+                ts_match = re.match(r"^(\d+)\.(\d+)\.(\d+)\.(\d+) [A-Z] ", text)
+                if not ts_match:
+                    continue
+                ts = tuple(int(g) for g in ts_match.groups())
+                if last_ts is not None and ts < last_ts:
+                    continue
+                last_ts = ts
+                # the `<timestamp> <level> ` strip is last: the patterns are
                 # anchored at the source name, not the line's start.
-                text = raw.decode("utf-8", "replace").rstrip("\n")
-                text = _strip_ansi(text)
-                msg = re.sub(r"^\S+ \S+ ", "", text)
+                msg = re.sub(r"^\S+ \S+ ", "", text.rstrip("\n"))
                 if (msg.strip() == "fit memory breakdown:"
                         or re.match(r"^common_memory_breakdown_print: \| memory breakdown", msg)):
                     rows, unread, pos = _read_fit_block(f, pos)
@@ -831,17 +858,38 @@ def _last_at(mm: "mmap.mmap", marks: tuple) -> int:
     return hit
 
 
+def _first_at(mm: "mmap.mmap", marks: tuple) -> int:
+    """The byte offset of the first record of that shape, or -1."""
+    hit = -1
+    for mark in marks:
+        pos = mm.find(mark)
+        if pos >= 0 and (hit < 0 or pos < hit):
+            hit = pos
+    return hit
+
+
 def scan_boundary(path: str) -> int | None:
     """The byte offset to stop parsing at, or None to parse the whole file.
 
-    The scan breaks at the load phase: the last `model loaded` line. Every fact
-    the table reads belongs to a load pass - the fit breakdown the Compute Buffer
-    row reads is the last one the load phase prints, and a record llama.cpp
-    prints after the load (the shutdown breakdown, the request chatter) is no
-    longer read: a slight deviation in one log is not worth the hundredfold
-    read that reading on would cost. A `rfind` over a read-only mapping
-    answers that without JSON-decoding a live log's request chatter, which on
-    a log is every record after the load phase.
+    The scan breaks at the load phase. Every fact the table reads belongs
+    to a load pass - the fit breakdown the Compute Buffer row reads is the
+    one the load phase prints, and a record llama.cpp prints after the
+    load (the shutdown breakdown, the request chatter) is no longer read:
+    a slight deviation in one log is not worth the hundredfold read that
+    reading on would cost.
+
+    A plain-text log's first `model loaded` is the real load phase: the
+    server loads before it serves, so every prompt echo of that line comes
+    after it, and a `find` over a read-only mapping stops at the first hit
+    instead of scanning the whole file for a later echo copy. A plain-text log
+    is one run - llama.cpp opens its `--log-file` with `fopen(path, "w")`
+    (common/log.cpp, `set_file`) - so the first load phase is the only one:
+    a log assembled by appending runs (`llama-server >> run.log`) is outside
+    this tool, and its frame reports the first run; the header's `parsed X%`
+    line is the tell, at ~1% for a log cut that early.
+    A JSONL log's echoes are escaped inside one record, so the last
+    `model loaded` (`rfind`) is the last genuine load, including a
+    second run appended to the log.
     """
     if not os.path.getsize(path):
         return None                      # an empty log: nothing to stop at
@@ -849,16 +897,16 @@ def scan_boundary(path: str) -> int | None:
     with open(path, "rb") as f:
         mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         try:
-            last_loaded = _last_at(mm, LOADED_MARKS if is_json else LOADED_MARKS_PLAIN)
+            loaded = _last_at(mm, LOADED_MARKS) if is_json else _first_at(mm, LOADED_MARKS_PLAIN)
         finally:
             mm.close()
-    if last_loaded < 0:
+    if loaded < 0:
         return None                      # no completed pass: read all
     with open(path, "rb") as f:
         # the anchor lands inside a record's line, so read on to that line's
-        # end: the last record worth parsing lies fully before that offset.
-        f.seek(last_loaded)
-        return last_loaded + len(f.readline())
+        # end: the record worth parsing lies fully before that offset.
+        f.seek(loaded)
+        return loaded + len(f.readline())
 
 
 def file_records(whole: dict, path: str) -> dict:
@@ -1261,6 +1309,22 @@ def _scan_records(path: str):
     return whole, st.passes, boundary, kept, n_rec
 
 
+def _is_real_load(p: dict) -> bool:
+    """Whether a pass actually allocated model buffers.
+
+    The fit probes force `load_mode = none` and `no_alloc`, so their
+    model-buffer lines print 0.00 MiB regardless of the user's
+    `--load-mode`; a real load allocates, so a non-zero buffer states
+    it in any mode, including `none`. With no model-buffer lines
+    stated at all, fall back to the mode: `dio`/`mmap` loads allocate.
+    """
+    if not p["compute"]:
+        return False
+    if p["buffers"]:
+        return any(v > 0 for v in p["buffers"].values())
+    return p["load_mode"] not in (None, "none")
+
+
 def _merge_loads(passes: list, target_idx: int, draft_idx: int, chosen: int) -> None:
     """Fold the target's records into the chosen (draft's) pass, tagged by
     context: the draft's own records are re-tagged ctx 1, the target's keep
@@ -1286,13 +1350,16 @@ def scan_log(path: str) -> dict:
 
     Where the scan stops: every fact above belongs to a load pass, and a live
     log's every following second is request chatter - on a log,
-    all but the first few thousand records. `scan_boundary` locates the last
-    `model loaded` line in raw bytes and parsing stops at that line, full
-    stop: nothing after it is read, whether a newer pass-open or a shutdown
-    breakdown follows; a log whose load never finished states no `model
-    loaded` line at all, and then the whole file is read. The fit breakdown
-    the Compute Buffer row reads is the last one the load phase prints; a
-    breakdown llama.cpp
+    all but the first few thousand records. `scan_boundary` locates the
+    load phase's `model loaded` line in raw bytes (the first one for a
+    plain-text log, whose later copies are prompt echoes and which is one run
+    because llama.cpp truncates its `--log-file`; the last one for a JSONL
+    log, whose echoes are escaped) and parsing stops at that
+    line, full stop: nothing after it is read, whether a newer pass-open
+    or a shutdown breakdown follows; a log whose load never finished
+    states no `model loaded` line at all, and then the whole file is read.
+    The fit breakdown the Compute Buffer row reads is the last one the
+    load phase prints; a breakdown llama.cpp
     prints after the load (the shutdown one) is no longer read, and a slight
     deviation in one log is not worth the hundredfold read that reading on
     would cost.
@@ -1316,15 +1383,17 @@ def scan_log(path: str) -> dict:
     # A dspark draft opens its own load pass: the target's records sit in the
     # second-to-last real load, the draft's in the last. The chosen pass is
     # the draft's, so the target's compute buffer, KV, recurrent and
-    # rotation records are never read. A real load is a pass with
-    # load_mode = mmap and sched_reserve records; the fit trials (load_mode
-    # = none) are not. When two real loads exist, merge the target's
-    # records into the chosen pass, tagged by context: the target's records
-    # keep ctx 0 (they were parsed before any draft context line), the
-    # draft's are re-tagged ctx 1.
+    # rotation records are never read. A real load allocates model
+    # buffers (see `_is_real_load`): the fit probes print 0.00 MiB
+    # buffers and force `load_mode = none` regardless of the user's
+    # `--load-mode`, while a real `none` load allocates too. When
+    # two real loads exist and the chosen pass is the second one,
+    # merge the target's records into it, tagged by context: the
+    # target's records keep ctx 0 (they were parsed before any
+    # draft context line), the draft's are re-tagged ctx 1.
     real_loads = [idx for idx in range(1, len(passes))
-                  if passes[idx]["load_mode"] == "mmap" and passes[idx]["compute"]]
-    if len(real_loads) == 2:
+                  if _is_real_load(passes[idx])]
+    if len(real_loads) == 2 and chosen == real_loads[1]:
         _merge_loads(passes, real_loads[0], real_loads[1], chosen)
 
     return {

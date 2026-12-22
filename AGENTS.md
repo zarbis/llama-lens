@@ -275,12 +275,29 @@ sized for the worst case.
   hundreds of times inside prompt text the model echoed, so an unanchored hunt
   for them is unsafe (`test_quoted_patterns_in_noise_are_not_parsed`).
 - The scan breaks at the load phase and says how far it read: `scan_boundary`
-  locates the last `model loaded` line in raw bytes with an `rfind` over a
-  read-only mapping — never by parsing — and parsing stops at that line, full
-  stop: nothing after it is read, whether a newer pass-open or shutdown chatter
-  follows. The fit breakdown a compute row falls back to is the last one the
-  load phase prints; a breakdown after `model loaded` (the shutdown one) is not
-  read.
+  locates the load phase's `model loaded` line in raw bytes over a read-only
+  mapping — never by parsing — and parsing stops at that line, full stop:
+  nothing after it is read, whether a newer pass-open or shutdown chatter
+  follows. A plain-text log uses the first `model loaded` (`find`), because
+  the server loads before it serves, so every later copy is a prompt echo, and
+  because **a plain-text log is one run**: llama.cpp opens its `--log-file`
+  with `fopen(path, "w")` (`common/log.cpp`, `set_file`), so the first load
+  phase is the only one. A plain log assembled by appending runs
+  (`llama-server >> run.log`) is out of scope, and its frame reports the first
+  run — the header's `parsed …` line, at ~1% of a log cut that early, is the
+  tell. A JSONL log uses the last `model loaded` (`rfind`), whose echoes are
+  escaped inside one record. The fit breakdown a compute row falls back to is
+  the last one the load phase prints; a breakdown after `model loaded` (the
+  shutdown one) is not read.
+- A plain-text line is a record only in its own shape: after the ANSI codes are
+  stripped it must read `<timestamp> <level> <msg>` and its timestamp must not
+  go backwards. Strip first, always — a colored log's line opens with its
+  timestamp's `\x1b[34m` prefix, so the shape exists only once the codes are
+  gone (`test_a_colored_plain_log_parses_the_same_facts`). The shape is what
+  stops an echoed log line, which a prompt dump prints as a plain continuation
+  line, from opening a pass the run never made, and the timestamp rule catches
+  the echo that quotes the prefix in full: it restates `0.00…` while the real
+  log has run on for minutes (`test_echoed_prompt_lines_do_not_create_passes`).
 
 **Frames.**
 
