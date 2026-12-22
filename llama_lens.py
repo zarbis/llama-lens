@@ -579,9 +579,19 @@ RE_BLK = re.compile(r"^blk\.(\d+)\.")
 # get_layer_buft_list(n_layer_all)` - names their device. The same table puts
 # `token_embd.weight` and `per_layer_token_embd.weight` in the INPUT layer, and
 # llama.cpp pins that layer to the CPU device (`dev_input = { cpu_dev, ... }`,
-# src/llama-model.cpp) with no printed record, so an input tensor the log never
-# names stays unattributed.
+# src/llama-model.cpp) with no printed record, so no layer record can place an
+# input tensor: the load_mode derivation below is the only figure a `none`/`dio`
+# pass gives it, and that figure is host-side. Under `mmap` there is no
+# derivation, so an input tensor the log never names prints dashes.
 RE_OUTLAYER = re.compile(r"^output(?:_norm|_hc_(?:fn|base|scale|norm|down|up))?\.weight$")
+# The same table's INPUT-layer names, every one a GGUF can carry. The dot
+# alternative keeps `token_embd_norm` / `token_embd_proj` out (both
+# LLM_TENSOR_LAYER_REPEATING - llama.cpp's own comment puts the norms on the
+# first layer, not the input layer), and the end anchor lets the suffix-less
+# names (`masked_embd_centroids`) match too.
+RE_INPUT = re.compile(r"^(?:token_embd|position_embd|token_types|value_embd"
+                      r"|per_layer_token_embd|mask_embd|masked_embd_(?:centroids|ordering))"
+                      r"(?:\.|$)")
 RE_MTMD_NT = re.compile(r"^mtmd_model_loader: n_tensors:\s+(\d+)")
 RE_KV = re.compile(
     r"^llama_kv_cache: size =\s+([\d.]+) MiB \(\s*(\d+) cells,\s+(\d+) layers,\s+([\d/]+) seqs\), "
@@ -1334,10 +1344,14 @@ def _merge_loads(passes: list, target_idx: int, draft_idx: int, chosen: int) -> 
     # the draft's cache records carry the same tagging, so its `size =` record
     # and its buffer and mmap records stay the draft context's own.
     passes[draft_idx]["kv_seq"] = [(e[0], 1) + e[2:] for e in passes[draft_idx]["kv_seq"]]
+    passes[draft_idx]["nextn"] = [(1,) + e for e in passes[draft_idx]["nextn"]]
     chosen_bucket = passes[chosen]
     for key in ("compute", "recurrent", "rotation", "rs_buffer"):
         chosen_bucket[key].extend(passes[target_idx][key])
     chosen_bucket["kv_seq"].extend(passes[target_idx]["kv_seq"])
+    # h_nextn is sized per context, so both contexts' buffers are resident and
+    # the row sums them; the tag says which context each one is.
+    chosen_bucket["nextn"].extend([(0,) + e for e in passes[target_idx]["nextn"]])
 
 
 def scan_log(path: str) -> dict:
@@ -1365,10 +1379,15 @@ def scan_log(path: str) -> dict:
     would cost.
 
     Which pass a family is read from:
-      - the chosen pass: tensor placements (overrides, fallbacks, lazy reads)
-        and the per-layer device assignments, KV / recurrent / rotation / compute
-        rows, the MoE cache line, the offload verdict, the projector's realized
-        hparams.
+      - the placement pass - the pass that loaded the MODEL's GGUF: tensor
+        placements (overrides, fallbacks, lazy reads), the per-layer device
+        assignments, the MoE cache line, the buffer totals and the offload
+        verdict. When the chosen pass is a second model's load, that pass's
+        records name ITS tensors, so reading them for the model's misplaces
+        every byte it states.
+      - the chosen pass: KV / recurrent / rotation / compute rows and the
+        projector's realized hparams - folded across both loads and tagged by
+        context when a second load merged.
       - the whole log: which files the log names, its -hf reference, system_info
         (the compute capability), the fit breakdown, the projector's pre-fit
         estimate. Model-level figures - tensor count, file size, file type,
@@ -1393,12 +1412,22 @@ def scan_log(path: str) -> dict:
     # draft context line), the draft's are re-tagged ctx 1.
     real_loads = [idx for idx in range(1, len(passes))
                   if _is_real_load(passes[idx])]
+    # Two real loads is the pair a load carries - the model's and a draft's, or
+    # the model's and a second model's - and a pass holds no more contexts than
+    # that, so the merge folds exactly one pass into the other. Fewer or more
+    # real loads state no such pair, and the placement stays the chosen pass's.
+    placement = chosen
     if len(real_loads) == 2 and chosen == real_loads[1]:
         _merge_loads(passes, real_loads[0], real_loads[1], chosen)
+        # The chosen pass is the second model's load: its layer records, its
+        # overrides and its buffer totals name ITS tensors. The model's bytes
+        # are placed by the pass that loaded them.
+        placement = real_loads[0]
 
     return {
         "load_passes": passes, "chosen_pass": chosen, "pass_total": total,
-        "pass_complete": complete, "pass_mode": passes[chosen]["load_mode"] if chosen else None,
+        "placement_pass": placement,
+        "pass_complete": complete,
         "log_facts": whole,
         # What the input WAS when this scan ran, so a frame can be told apart
         # from a re-run of the same file: a live log grows and is truncated
@@ -1767,20 +1796,20 @@ class Facts(TypedDict):
     cc: float | None               # CUDA compute capability: no cc, no cuBLAS row
 
 
-def _tensor_placement(chosen: dict) -> dict:
-    """Per-tensor placement from the chosen pass's records.
+def _tensor_placement(placed: dict) -> dict:
+    """Per-tensor placement from the placement pass's records.
 
     host: the log overrode the buffer type to CUDA_Host; cpu: a fallback
     group went to CPU (host-side memory, so it lands in the Host column);
     disk: lazy read (the bytes stay on the file, not in the process).
     """
     placement: dict = {}
-    for name, _mib, target in chosen.get("override", []):
+    for name, _mib, target in placed.get("override", []):
         placement[name] = "host" if target == "CUDA_Host" else "device"
-    for name, _q, _count, _from, to in chosen.get("fallback", []):
+    for name, _q, _count, _from, to in placed.get("fallback", []):
         if to.upper() == "CPU" or to == "CUDA_Host":
             placement[name] = "host"
-    for name in chosen.get("lazy", {}):
+    for name in placed.get("lazy", {}):
         placement[name] = "disk"
     return placement
 
@@ -1800,8 +1829,8 @@ def _layer_of(name, layer_dev, n_layer_all):
 def _tensor_where(name, placement, layer_dev, n_layer_all, load_mode):
     """The placement a record gives a tensor, or None when no record names it.
 
-    Returns (where, derived): the derived `host`/`device` placements come
-    from the load_mode unambiguously, so the row's Source cell says so.
+    Returns (where, derived): a derived placement follows the load mode
+    unambiguously, so the row's Source cell says it is derived.
     """
     where = placement.get(name)
     if where is None:
@@ -1816,14 +1845,19 @@ def _tensor_where(name, placement, layer_dev, n_layer_all, load_mode):
         if dev:
             where = place_of(dev)
     # A tensor no record names is still placed when the load_mode unambiguously
-    # says where it sits: `none` puts every layer on the CPU, `dio` puts every
-    # tensor in the device buffer. `mmap` is already handled by the fallback
-    # record, so no derivation is needed there.
+    # says where it sits: `none` puts every layer on the CPU, `dio` the
+    # repeating layers in the device buffer. `mmap` is already handled by the
+    # fallback record, so no derivation is needed there.
+    # The input layer is the exception in both: llama.cpp pins it to the CPU
+    # device whatever the offload count (`dev_input = { cpu_dev, ... }`,
+    # src/llama-model.cpp), so an input name the log never names sits
+    # host-side. Deriving it to the device buffer would read host memory as
+    # VRAM - the pass's own `CUDA_Host model buffer size` record carries it.
     if where is None:
         if load_mode == "none":
             return "host", True
         if load_mode == "dio":
-            return "device", True
+            return "host" if RE_INPUT.match(name) else "device", True
     return where, False
 
 
@@ -1855,16 +1889,16 @@ def _accumulate_tensor(d, t, name, placement, layer_dev, n_layer_all, load_mode)
         d["device_bytes"] += t["n_bytes"]
 
 
-def _tensor_categories(gguf_tensors, chosen, gguf_fields):
+def _tensor_categories(gguf_tensors, placed, gguf_fields):
     """Group the GGUF's tensors by category, with their placement bytes."""
-    placement = _tensor_placement(chosen)
-    layer_dev = dict(chosen.get("layers") or {})
+    placement = _tensor_placement(placed)
+    layer_dev = dict(placed.get("layers") or {})
     n_layer_all = max(layer_dev) if layer_dev else None
     arch = gguf_fields.get("general.architecture", "")
     bc = gguf_fields.get(arch + ".block_count")
     nn = gguf_fields.get(arch + ".nextn_predict_layers")
     mtp_cutoff = bc - nn if (bc is not None and nn is not None and nn > 0) else None
-    load_mode = chosen.get("load_mode")
+    load_mode = placed.get("load_mode")
     categories: dict = {}
     for name, t in gguf_tensors.items():
         cat = _classify_name(name, mtp_cutoff)
@@ -2064,14 +2098,21 @@ def _tensor_sums(categories):
 
 
 def _nextn_facts(chosen):
+    """The `Nextn Buffer (h_nextn)` row's figures, summed over every context.
+
+    The record is per context, so a merged pair carries both contexts' buffers:
+    each tuple's last two items are the device label and the size, and the row
+    sums them - a draft's zero states no buffer of its own, it does not revoke
+    the target's.
+    """
     nextn_buf = chosen.get("nextn") or []
-    nextn_mib = sum(s for _l, s in nextn_buf) or None
-    nextn_place = place_of_labels([l for l, _s in nextn_buf])
+    nextn_mib = sum(e[-1] for e in nextn_buf) or None
+    nextn_place = place_of_labels([e[-2] for e in nextn_buf])
     return nextn_mib, nextn_place
 
 
 def gather_facts(L, resolved: Resolved, headers: Headers) -> Facts:
-    """Gather the table's facts from the chosen pass and the GGUF headers.
+    """Gather the table's facts from the passes and the GGUF headers.
 
     Takes the Resolved and Headers that main() located and read - the second
     model's files, and the per-kind tensors and fields - and returns the facts
@@ -2079,13 +2120,20 @@ def gather_facts(L, resolved: Resolved, headers: Headers) -> Facts:
     KV / recurrent / MoE / projector / draft rows, and the fit and scratch
     figures. The scan's raw pass and log dicts stay behind this seam: every
     shape a row builder reads is a key of the returned Facts.
+
+    Two passes feed it: the placement pass states the model's tensors, their
+    placements, the MoE cache and the buffer totals, and the chosen pass states
+    the contexts' rows - folded across both loads when a second one merged.
     """
     whole = L["log_facts"]
     gguf_tensors, gguf_fields = headers.model, headers.fields
-    chosen = L["load_passes"][L["chosen_pass"]] if L["chosen_pass"] < len(L["load_passes"]) else {}
+    passes = L["load_passes"]
+    chosen = passes[L["chosen_pass"]] if L["chosen_pass"] < len(passes) else {}
+    placed = (passes[L["placement_pass"]]
+              if L["placement_pass"] < len(passes) else {})
 
-    # ---- tensor placement, from the chosen pass -----------------------------
-    categories = _tensor_categories(gguf_tensors, chosen, gguf_fields)
+    # ---- tensor placement, from the pass that loaded the model ---------------
+    categories = _tensor_categories(gguf_tensors, placed, gguf_fields)
     tensors = _tensor_sums(categories)
 
     ctx = _context_rows(chosen, whole)
@@ -2108,7 +2156,7 @@ def gather_facts(L, resolved: Resolved, headers: Headers) -> Facts:
         "fit_compute_dev": ctx["fit_compute_dev"], "fit_compute_host": ctx["fit_compute_host"],
         "fit_unread_rows": ctx["fit_unread_rows"],
         "nextn_mib": nextn_mib, "nextn_place": nextn_place,
-        "moe": chosen.get("moe"),
+        "moe": placed.get("moe"),
         "proj_nt": chosen.get("mtmd_nt"),
         "proj_total_mib": proj["proj_total_mib"], "proj_model_mib": proj["proj_model_mib"],
         "proj_compute_mib": proj["proj_compute_mib"], "proj_place": proj["proj_place"],
@@ -2157,8 +2205,13 @@ def _model_line(whole: dict, headers: Headers, model_files) -> str:
         name_src if model_name else "no source")
 
 
-def _log_lines(L: dict, chosen: dict) -> tuple:
-    """The Log, parsed, Load and Buffers lines, and the pass's buffer total."""
+def _log_lines(L: dict, placed: dict) -> tuple:
+    """The Log, parsed, Load and Buffers lines, and the pass's buffer total.
+
+    The pass here is the placement pass: its `load_mode`, offload verdict and
+    buffer totals are the model load's own, and its buffer total is the figure
+    the model block's parenthetical reconciles against the file's size.
+    """
     log_stats = L["log"]
     out = ["Log:      %s (%.2f MiB, mtime %s)"
            % (log_stats["path"], log_stats["bytes"] / MIB,
@@ -2167,15 +2220,16 @@ def _log_lines(L: dict, chosen: dict) -> tuple:
     pct = (100.0 * log_stats["records"] / log_stats["total"]
            if log_stats["total"] else 0.0)
     out.append("          parsed %.0f%% of records" % pct)
-    off = chosen.get("offload")
+    off = placed.get("offload")
+    mode = placed.get("load_mode")
     out.append("Load:     %s%s" % (
-        "load_mode = %s" % L["pass_mode"] if L["pass_mode"] else "load_mode unknown",
+        "load_mode = %s" % mode if mode else "load_mode unknown",
         ", offloaded %d/%d layers to GPU" % off if off else ""))
-    bufs = chosen.get("buffers", {})
+    bufs = placed.get("buffers", {})
     if bufs:
         out.append("Buffers:  %s (log)" % (
             ", ".join("%s %s GiB in %d" % (bt, _fmt(_mib(s)),
-                                            chosen["buffer_counts"].get(bt, 0))
+                                            placed["buffer_counts"].get(bt, 0))
                       for bt, s in sorted(bufs.items(), key=lambda x: -x[1]))))
     log_bytes = int(sum(bufs.values()) * MIB) if bufs else None
     return out, log_bytes
@@ -2314,11 +2368,14 @@ def build_header(L, resolved: Resolved, headers: Headers):
     a full render.
     """
     whole = L["log_facts"]
-    chosen = L["load_passes"][L["chosen_pass"]] if L["chosen_pass"] < len(L["load_passes"]) else {}
+    passes = L["load_passes"]
+    chosen = passes[L["chosen_pass"]] if L["chosen_pass"] < len(passes) else {}
+    placed = (passes[L["placement_pass"]]
+              if L["placement_pass"] < len(passes) else {})
     gibs = lambda b: _fmt(_div(b, GIB))
     model_files, draft_files = resolved.model, resolved.draft
     out = [_model_line(whole, headers, model_files)]
-    log_lines, log_bytes = _log_lines(L, chosen)
+    log_lines, log_bytes = _log_lines(L, placed)
     out += log_lines
     prov = _provenance_line(resolved.files_src)
     if prov:
@@ -2591,9 +2648,9 @@ def _placement_src(d):
     if d.get("by_derived"):
         src += " (%d derived)" % d["by_derived"]
         notes = (("load_mode derivation",
-                  "an un-named tensor sits where its layer sits; "
-                  "`none` puts every tensor on the CPU; `dio` puts every tensor in "
-                  "the device buffer"),)
+                  "a tensor no record names sits where the load mode says: `none` "
+                  "on the CPU, `dio` in the device buffer - except an input-layer "
+                  "name, which llama.cpp pins to the CPU whatever the offload count"),)
     return src, notes
 
 
@@ -3050,7 +3107,7 @@ def build_table(facts: Facts, color: bool = True, footer: bool = False,
 
     The facts are the parsed + computed figures the table reads: the TENSORS
     categories and their sums, the KV / recurrent / MoE / projector / draft
-    rows, the fit and scratch figures, and the chosen pass + whole log.
+    rows, and the fit and scratch figures.
     `sort` orders the table's rows - roots and their children - by its
     column, largest first; the default (vram) ranks by the VRAM column,
     `total` keeps the root order the table has always printed, and `name`

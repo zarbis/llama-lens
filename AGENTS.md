@@ -77,10 +77,11 @@ sized for the worst case.
   `TOTAL` sums the root rows. A parent sums its children **in bytes, never by
   adding rounded GiB cells**, so rounding happens once — a parent can print a
   cent above or below its printed children.
-- A placement cell no record supports stays `-`, and the row's Source cell says
-  how many of the row's tensors *were* placed. A short placement sum is a real
-  reading: the header's `Buffers:` line reconciles it (the doc's cross-check
-  table shows that arithmetic).
+- A placement cell no record supports stays `-`, unless the `load_mode`
+  derivation places it — that cell is labelled `(N derived)` in the row's Source
+  cell. The row's Source cell says how many of its tensors *were* placed. A
+  short placement sum is a real reading: the header's `Buffers:` line reconciles
+  it (the doc's cross-check table shows that arithmetic).
 
 **The `<=` mark.**
 
@@ -245,7 +246,15 @@ sized for the worst case.
 
 - The last complete pass only — decided in the parser, never in the frame. A log
   that loads the model twice (fit trial, then the real load) is split into load
-  passes, and the placement, KV, recurrent and `Compute Buffer` rows read one.
+  passes, and every row reads one of them: the contexts' rows read the merged
+  pair tagged by context, the model's placement reads the pass that loaded the
+  model GGUF.
+- Two real loads and the chosen pass is the second one: the contexts' records are
+  folded and tagged by context, but the MODEL's tensors are placed by the pass
+  that loaded them — the second pass's layer records, overrides and buffer
+  totals name its own tensors. A real log read its `Experts` row 44.62 GiB in
+  VRAM off the second model's load while the pass that loaded the model stated
+  those bytes on `CUDA_Host` (`test_the_models_tensors_are_placed_by_the_pass_that_loaded_them`).
 - No printed cell numbers a pass: the `Load:` line states only what that pass did
   in the log's own words, a compute row's Source names the record it read
   (`log sched_reserve`, or `log fit` when the pass states no reserve), a placement
@@ -263,8 +272,13 @@ sized for the worst case.
   repeating layer takes the output layer's device, where llama.cpp files any
   block that is not a model layer; that record also places `output.weight`,
   `output_norm.weight` and the `output_hc_*` heads (`src/llama-arch.cpp`). An
-  input-layer name no record names (`token_embd.weight`) stays a dash — llama.cpp
-  pins that layer to the CPU device without printing a record.
+  input-layer name no record names (`token_embd.weight`) is placed by the
+  `load_mode` derivation, host-side and never in VRAM: llama.cpp pins that layer
+  to the CPU device whatever the offload count (`dev_input = { cpu_dev, ... }`,
+  `src/llama-model.cpp`) and prints no record, so the pass's own `CUDA_Host
+  model buffer size` is what carries those bytes. `mmap` derives nothing — its
+  tensors are placed by the fallback records, and one no record names prints
+  dashes.
 - The `done_getting_tensors … (and N others)` lines count a group whose members
   the log never lists: those bytes stay unattributed, never `one named tensor ×
   the group's count`.

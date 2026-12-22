@@ -673,6 +673,33 @@ def test_the_nextn_rows_print_their_own_record():
     assert not any("Nextn" in s for s in items), items
 
 
+def test_both_contexts_nextn_buffers_are_summed():
+    """A merged pair's two `h_nextn` records both reach the row.
+
+    Each context sizes its own handoff buffer, and both are resident, so the
+    row sums them - the same rule the recurrent records follow. Read from the
+    chosen pass alone, a draft's buffer would leave the table while the target's
+    stayed, and the `RUNTIME` parent would sum a buffer the run holds.
+    """
+    shard = make_gguf(tmp("nextn2.gguf"),
+                      [("token_embd.weight", (4096, 256), I8, 0)])
+    log = make_log_lines(tmp("nextn2.log"), [
+        LOAD_PASS_MMAP,
+        'sched_reserve:      CUDA0 compute buffer size =  500.00 MiB',
+        'h_nextn_dev_alloc:  CUDA0 h_nextn buffer size =   20.01 MiB',
+        LOAD_PASS_MMAP,
+        'sched_reserve:      CUDA0 compute buffer size =  250.00 MiB',
+        'h_nextn_dev_alloc:  CUDA0 h_nextn buffer size =   10.00 MiB',
+        MODEL_LOADED,
+    ])
+    all_rows, _roots = rows_for(log, [shard])
+    row = row_named(all_rows, "Nextn Buffer (h_nextn)")
+    assert _num(row.total) == round(30.01 / 1024, 2), row
+    assert _num(row.vram) == round(30.01 / 1024, 2), row
+    parent = row_named(all_rows, "RUNTIME")
+    assert _num(parent.total) == round((500.00 + 250.00 + 30.01) / 1024, 2), parent
+
+
 def test_total_is_sum_of_roots():
     """The TOTAL row's Total GiB equals the sum of the root categories'."""
     facts = base_facts()
@@ -899,8 +926,10 @@ def test_output_layer_record_places_output_weights():
     The same table files `token_embd.weight` and `per_layer_token_embd.weight`
     under the INPUT layer, which llama.cpp pins to the CPU device
     (`dev_input = { cpu_dev, ... }`, src/llama-model.cpp) without printing a
-    record, so a name on that layer no record names stays a dash; so does any
-    name the table does not file in the output layer.
+    record, so the load_mode derivation places such a name host-side
+    (`test_a_dio_input_tensor_is_not_read_as_vram`) - never a dash. These facts
+    carry no derivation, so what they name no record reaches prints dashes, and
+    so does any name the table does not file in the output layer.
     Every llama.cpp code placement is named in the row's Source cell.
     """
     facts = base_facts()
@@ -926,6 +955,92 @@ def test_output_layer_record_places_output_weights():
         row = row_named(all_rows, name)
         for cell in (row.vram, row.ram, row.disk):
             assert _num(cell) is None, (name, cell, row)
+
+
+def test_a_dio_input_tensor_is_not_read_as_vram():
+    """The `dio` derivation puts the input layer host-side, never in VRAM.
+
+    llama.cpp pins the input layer to the CPU device whatever the offload count
+    (`dev_input = { cpu_dev, ... }`, src/llama-model.cpp), so the pass's own
+    `CUDA_Host model buffer size` carries `token_embd.weight` while its CUDA0
+    buffer holds the offloaded layers only. Deriving that tensor to the device
+    buffer moves host bytes into VRAM: a real `dio` log read its VRAM column
+    0.95 GiB over the log's own CUDA0 figure and its RAM column the same amount
+    short. The repeating layer's tensor keeps its layer record either way.
+    """
+    shard = make_gguf(tmp("dioint.gguf"), [
+        ("token_embd.weight", (262144, 1024), I8, 0),      # 0.25 GiB, input layer
+        ("blk.0.attn_q.weight", (262144, 1024), I8, 0),    # 0.25 GiB, layer 0
+    ])
+    log = make_log_lines(tmp("dioint.log"), [
+        LOAD_PASS_DIO,
+        'load_tensors: layer   0 assigned to device CUDA0, is_swa = 0',
+        'load_tensors:        CUDA0 model buffer size =  256.00 MiB',
+        'load_tensors:    CUDA_Host model buffer size =  256.00 MiB',
+        MODEL_LOADED,
+    ])
+    all_rows, _roots = rows_for(log, [shard])
+    emb = row_named(all_rows, "Embeddings")
+    assert _num(emb.ram) == 0.25, ("the input layer's bytes are host memory", emb)
+    assert _num(emb.vram) is None, ("never the device buffer", emb)
+    attn = row_named(all_rows, "Attention")
+    assert _num(attn.vram) == 0.25, ("the offloaded layer keeps its record", attn)
+    tens = row_named(all_rows, "TENSORS")
+    assert _num(tens.vram) == 0.25 and _num(tens.ram) == 0.25, tens
+
+
+def test_the_models_tensors_are_placed_by_the_pass_that_loaded_them():
+    """A second model's load does not place the first model's tensors.
+
+    Two real loads: the model's, then another model's. The chosen pass is the
+    second one, so its layer records and overrides name ITS tensors - reading
+    them for the model's bytes places every figure the second pass states. A
+    real log did exactly that: its Experts row read 44.62 GiB in VRAM while the
+    pass that loaded the model stated those bytes on CUDA_Host. The model's
+    placements, its MoE cache line and the header's `Buffers:` line all come
+    from the pass that loaded the model; the contexts' rows still read the
+    merged pair.
+    """
+    a = make_gguf(tmp("place_a.gguf"),
+                  [("blk.0.ffn_down_exps.weight", (512, 1048576), I8, 0)])  # 0.50 GiB
+    b = make_gguf(tmp("place_b.gguf"),
+                  [("blk.9.ffn_down_exps.weight", (1024, 1048576), I8, 0)])  # 1.00 GiB
+    log = make_log_lines(tmp("place.log"), [
+        "srv    load_model: local path '%s'" % a,
+        "llama_model_loader: loaded meta data with 5 key-value pairs"
+        " and 1 tensors from %s" % a,
+        LOAD_PASS_DIO,
+        'load_tensors: layer   0 assigned to device CUDA0, is_swa = 0',
+        'tensor blk.0.ffn_down_exps.weight (0.50 MiB iq2_xs)'
+        ' buffer type overridden to CUDA_Host',
+        'impl: CUDA_Host MoE cache size =  256.00 MiB for 512.00 MiB of host experts, '
+        '100% of the misses on the CPU',
+        'sched_reserve:      CUDA0 compute buffer size =  512.00 MiB',
+        'load_tensors:        CUDA0 model buffer size =   64.00 MiB',
+        'load_tensors:    CUDA_Host model buffer size =  512.00 MiB',
+        "llama_model_loader: loaded meta data with 9 key-value pairs"
+        " and 1 tensors from %s" % b,
+        LOAD_PASS_DIO,
+        'load_tensors: layer   9 assigned to device CPU, is_swa = 0',
+        'impl: CUDA0 MoE cache size =  128.00 MiB for 1024.00 MiB of host experts, '
+        '0% of the misses on the CPU',
+        'sched_reserve:      CUDA0 compute buffer size =  256.00 MiB',
+        'load_tensors:        CUDA0 model buffer size = 1024.00 MiB',
+        MODEL_LOADED,
+    ], levels=["info", "info", "info", "debug", "info", "info", "info", "info", "info",
+               "info", "info", "debug", "info", "info", "info"])
+    out = run_budget(log, [], ["--header", "on"])
+    rows = table_cells(out)
+    exp = rows["Experts"]
+    assert num(exp, "RAM GiB") == 0.50, ("the model's own override places it", out)
+    assert num(exp, "VRAM GiB") is None, ("the second pass's layer record does not", out)
+    moe = rows["MoE CACHE"]
+    assert num(moe, "RAM GiB") == 0.25, ("the model pass's MoE line places it", out)
+    assert num(moe, "VRAM GiB") is None, ("the second pass's MoE line does not", out)
+    lines = out.splitlines()
+    assert any("CUDA_Host 0.50 GiB" in l for l in lines), out   # the model pass's buffers
+    assert not any("CUDA0 1.00 GiB" in l for l in lines), \
+        "the header read the second model's buffers:\n%s" % out
 
 
 def test_chatter_after_the_load_marker_is_not_parsed():
