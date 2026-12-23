@@ -227,6 +227,14 @@ sized for the worst case.
   and which is another one. Explicit shards go through the same first-model-then-
   second-model grouping, so an explicit list cannot fold two whole models into
   one block and one total (`test_explicit_shards_stay_separate_models`).
+- A `--ple` file, or any file this flag appends, is the loader's own:
+  `llama_model_loader: appended extra GGUF shard <path>` names it and merges its
+  tensors into the model's list (the log's `loaded meta data … N tensors` count
+  includes them, and `using N registered tensors instead of M declared` says the
+  same). It joins the model's group, its block and its categories — a second
+  group would print the model's own PLE tensor as another model with its own
+  total. A split model's shards are silent, so this record is the only name an
+  appended file gets (`test_an_appended_ple_shard_is_the_models_own_file`).
 - The header block: the model's log figures (tensor count, file size) live in the
   block's own parenthetical, so its `total:` prints bare unless the log's own
   `print_info: file size` and the pass's buffer totals DISAGREE — then they print

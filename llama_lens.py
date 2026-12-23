@@ -26,7 +26,9 @@ Usage:
                              [--sort total|vram|ram|disk|name] <log> [<shard> ...]
 
     <log> is required. Shards are optional: explicit args > located from the
-    log's local paths (expanded to their split siblings). A bad flag, a missing
+    log's local paths (expanded to their split siblings) plus the GGUFs the
+    loader appended (`appended extra GGUF shard`, a `--ple` file), which are the
+    model's own files. A bad flag, a missing
     file, or an unlocatable model exits non-zero. The first option of every
     flag is its default: --color on, --header off, --footer off, --source off,
     --sort vram. --sort orders the table's rows - the roots and the children
@@ -559,6 +561,15 @@ RE_MMFILE = re.compile(r"^srv    load_model: loaded multimodal model, '([^']+)'"
 RE_META = re.compile(
     r"^llama_model_loader: loaded meta data with (\d+) key-value pairs and (\d+) tensors from (\S+)")
 RE_MULTI_META = re.compile(r"^llama_model_loader: additional (\d+) GGUFs? metadata loaded")
+# A `--ple` file, or any file this flag appends, is the loader's OWN file: it
+# joins the merged tensor list the `loaded meta data` line counts (the log's
+# `using 1043 registered tensors instead of 1042 declared tensors` says the
+# same), so its tensors are the model's and its bytes belong to the model's
+# block. A split model's shards are silent - the head shard's `local path`
+# stands for them - so this record is the only name a file the loader appended
+# ever gets, and reading nothing from it leaves the model's largest tensor off
+# the table.
+RE_EXTRA_SHARD = re.compile(r"^llama_model_loader: appended extra GGUF shard (\S+)")
 RE_FILESIZE = re.compile(r"^print_info: file size\s+= ([\d.]+) GiB \(([\d.]+) BPW\)")
 RE_FILETYPE = re.compile(r"^print_info: file type\s+= (.+)")
 RE_SYSINFO = re.compile(r"^cmn\s+common_param: system_info:.*CUDA\s*:\s*ARCHS\s*=\s*(\d+)")
@@ -987,6 +998,12 @@ def _h_multi_meta(m, w):
     return True
 
 
+def _h_extra_shard(m, w):
+    # a file the loader appended: the model's own, joined to its group
+    w["extra_shards"].append(m.group(1))
+    return True
+
+
 def _h_meta(m, w):
     # this line opens a file's records: what follows describes this file
     w["meta_paths"].append(m.group(3))
@@ -1193,6 +1210,7 @@ _RECORDS: tuple[tuple["re.Pattern", str, Callable], ...] = (
     (RE_LOCAL, "whole", _h_local),
     (RE_MMFILE, "whole", _h_mmfile),
     (RE_MULTI_META, "whole", _h_multi_meta),
+    (RE_EXTRA_SHARD, "whole", _h_extra_shard),
     (RE_META, "file", _h_meta),
     (RE_FILESIZE, "file", _h_filesize),
     (RE_FILETYPE, "file", _h_filetype),
@@ -1276,7 +1294,7 @@ def _scan_records(path: str):
     """
     whole: dict = {
         "hf_ref": None, "local_paths": [], "mmproj_paths": [],
-        "meta_paths": [], "extra_ggufs": None, "cc": None,
+        "meta_paths": [], "extra_ggufs": None, "extra_shards": [], "cc": None,
         # Model-level config belongs to the file its records describe: each
         # `loaded meta data ... from <path>` line opens a file's records, and
         # the `print_info` lines that follow state THAT file's size, type and
@@ -1516,20 +1534,29 @@ def _append_side_ggufs(named, whole, lora_path, resolve=None):
         named.append((lora_path, lora_path, "lora"))
 
 
+def _extra_shards(whole: dict) -> list:
+    """The GGUFs the loader appended (`--ple`, or any appended file), as
+    model-group entries: the loader merged their tensors into the model's own
+    list, so they are the model's files and not a second model."""
+    return [(p, p, "model") for p in whole.get("extra_shards", [])]
+
+
 def _named_entries(L: dict, explicit: list | None) -> tuple:
     """The named GGUFs, in log order, as (path, spelling, kind) pairs, plus the src."""
     whole = L["log_facts"]
     lora_path = (L["load_passes"][L["chosen_pass"]].get("lora_path")
                  if L["load_passes"] else None)
     if explicit:
-        named: list = [(p, log_spelling(p, L), None) for p in explicit]
+        named: list = ([(p, log_spelling(p, L), None) for p in explicit]
+                       + _extra_shards(whole))
         # The run's projector is part of its load: a `loaded multimodal model`
         # record states it outright, so it joins the frame even when the
         # command line named only the model's shards.
         _append_side_ggufs(named, whole, lora_path,
                        resolve=lambda p: local_sibling(p, explicit) or p)
         return named, "args"
-    named = [(p, p, None) for p in whole["local_paths"] + whole["meta_paths"]]
+    named = ([(p, p, None) for p in whole["local_paths"] + whole["meta_paths"]]
+             + _extra_shards(whole))
     _append_side_ggufs(named, whole, lora_path)
     return named, "log paths"
 
@@ -1569,6 +1596,20 @@ def _bucket_entry(raw, spelling, kind, groups, seen, missing, projector, lora):
     files = locate_gguf_split(raw)
     if not files:
         missing.append(raw)
+        return None
+    if kind == "model":
+        # The loader appended this file into the model it already had: its
+        # tensors sit in the merged tensor list the `loaded meta data` line
+        # counts, so it joins the model's group and its block. Opening it as
+        # another group would read the model's own PLE tensor as a second
+        # model with its own total.
+        pairs = [(p, spelling) for p, _n in files]
+        if groups:
+            groups[0][1].extend(pairs)
+        else:
+            head = _stat_key(files[0][0])
+            if head is not None:
+                groups.append((head, pairs))
         return None
     # Only `mmproj` in a basename is a fact about which GGUF a file is, and
     # a multimodal record states the same thing: either way its tensors

@@ -1808,6 +1808,45 @@ def test_a_split_model_shard_count_is_not_an_extra_gguf():
                 " not among the files listed above)" in out, out
 
 
+def test_an_appended_ple_shard_is_the_models_own_file():
+    """`--ple` is appended into the loader, so its tensors are the model's.
+
+    llama.cpp names an appended GGUF with `appended extra GGUF shard <path>`
+    and merges its tensors into the model's own list, so the `loaded meta data`
+    line's tensor count already includes them. Reading no record from it left
+    the model's largest tensor off the table and its block short by that file's
+    bytes - a 103 GiB PLE the header could not name. The file joins the model's
+    group and its block, and its tensors join the model's categories; opening it
+    as another group would print it as a second model with its own total.
+    """
+    shard = make_gguf(tmp("ple-model.gguf"),
+                      [("blk.0.ffn_down_exps.weight", (512, 1048576), I8, 0)])
+    ple = make_gguf(tmp("ple-engram.gguf"),
+                    [("per_layer_token_embd.weight", (129280, 5120), I8, 0)])
+    log = make_log_lines(tmp("ple.log"), [
+        "srv    load_model: local path '%s'" % shard,
+        "llama_model_loader: appended extra GGUF shard %s"
+        " (declared split numbering ignored)" % ple,
+        "llama_model_loader: additional 1 GGUFs metadata loaded",
+        "llama_model_loader: loaded meta data with 5 key-value pairs "
+        "and 2 tensors from %s" % shard,
+        LOAD_PASS_MMAP,
+        MODEL_LOADED,
+    ])
+    for args in ([shard], []):  # named on the command line, and located from the log
+        out = run_budget(log, args, ["--header", "on"])
+        assert "model (2 files)" in out and "ple-engram.gguf" in out, out
+        assert "second model" not in out and "draft model" not in out, out
+        # the appended file is one of the count, so nothing is left unlisted
+        assert "more GGUF's metadata loaded" not in out, out
+        rows = table_cells(out)
+        assert rows["TENSORS"]["Tensors"] == "2", rows["TENSORS"]
+        ple_gib = num(rows["PLE"], "Total GiB")
+        assert ple_gib is not None and ple_gib > 0.5, rows["PLE"]
+        all_gib = num(rows["TENSORS"], "Total GiB")
+        assert all_gib is not None and all_gib > ple_gib, rows["TENSORS"]
+
+
 def test_recurrent_state_one_buffer_folds_to_the_row():
     """One RS buffer whose cells all equal its parent's row says nothing extra.
 
