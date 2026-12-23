@@ -273,6 +273,59 @@ LOAD_PASS_NONE = ('load_tensors: loading model tensors, this can take a while...
                   '(load_mode = none)')
 MODEL_LOADED = 'srv  server_run_i: model loaded'
 
+# One record line per source family, so the needle tests below exercise the
+# whole registry rather than a handful of neighbours.
+CORPUS = [
+    LOAD_PASS_MMAP,
+    MODEL_LOADED,
+    "srv    load_model: loading model 'org/repo'",
+    "srv    load_model: local path '/x/y.gguf'",
+    "srv    load_model: loaded multimodal model, '/x/mmproj.gguf'",
+    "srv    load_model: [mtmd] estimated worst-case memory usage of mmproj is 120.00 MiB",
+    "srv    load_model: [mtmd] adding 12.00 MiB to fit_params_target for device CUDA0",
+    "llama_model_loader: loaded meta data with 30 key-value pairs and 200 tensors from /x/y.gguf",
+    "llama_model_loader: additional 1 GGUF metadata loaded",
+    "llama_model_loader: appended extra GGUF shard /x/ple.gguf",
+    "llama_model_loader: model name:   Qwen3",
+    "print_info: file size   = 8.20 GiB (4.50 BPW)",
+    "print_info: file type   = Q4_0",
+    "cmn  common_param: system_info: n_ctx = 4096, CUDA : ARCHS = 750",
+    "tensor blk.0.ffn_up_exps (12.00 MiB CPU) buffer type overridden to CUDA0",
+    "done_getting_tensors: tensor 'blk.0.ffn_up_exps' (Q4_0) (and 3 others) cannot be "
+    "used with preferred buffer type CUDA_Host, using CPU instead",
+    "add: tensor blk.1.attn_k.weight (size = 2.00 MiB) lazy read enabled",
+    "load_tensors: CUDA0 model buffer size = 4100.00 MiB",
+    "load_tensors: layer 12 assigned to device CUDA0, is_swa = 0",
+    "load_tensors: offloaded 40/48 layers to GPU",
+    "load_tensors: loaded 200 tensors from /x/y.gguf",
+    "llama_kv_cache: size = 800.00 MiB ( 12 cells, 48 layers, 1/1 seqs), K (q8_0): 400.00 MiB,"
+    " V (q8_0): 400.00 MiB",
+    "operator(): creating indexer KV cache, size = 12 cells",
+    "llama_kv_cache: CUDA0 KV buffer size = 400.00 MiB",
+    "llama_kv_cache: mmap KV buffer size = 12.00 MiB (3 layers, file-backed in /x/kv)",
+    "llama_kv_cache: layer 5: dev = CUDA0",
+    "llama_memory_recurrent: size = 1.00 MiB",
+    "llama_memory_recurrent: CUDA_Host RS buffer size = 0.50 MiB",
+    "init_rotation: CUDA0 rotation buffer size = 0.20 MiB",
+    "sched_reserve: CUDA0 compute buffer size = 7026.00 MiB",
+    "h_nextn_dev_alloc: CUDA0 h_nextn buffer size = 3.00 MiB",
+    "impl: CUDA_Host MoE cache size = 100.00 MiB for 200.00 MiB of host experts,"
+    " 50% of the misses on the CPU",
+    "impl: 12 layers, CUDA_Host: 8 slots (50.00%, 100.00 tokens worth)",
+    "mtmd_model_loader: n_tensors: 40",
+    "mtmd_context: CUDA0 compute buffer size = 20.00 MiB",
+    "load_hparams: model size: 4000.00 MiB",
+    "load_hparams: metadata size: 1.00 MiB",
+    "common_speculative_init_result: creating MTP draft context against the target model",
+    "spec common_specu: adding speculative implementation 'ngram'",
+    "llama_adapter_lora_init: loading lora adapter from '/x/lora.gguf'",
+    "llama_adapter_lora_init_impl: lora for 'a' -> 'b'",
+    "llama_adapter_lora_init_impl: CUDA0 LoRA buffer size = 1.00 MiB",
+    "llama_adapter_lora_init_impl: loaded 30 tensors from lora file",
+    "mtmd_model_loader: model name: clip",
+    "chatter that matches no needle at all",
+]
+
 
 def available_logs():
     """The logs directory, and the .log names in it."""
@@ -1719,6 +1772,58 @@ def test_quoted_patterns_in_noise_are_not_parsed():
     assert "8888" not in out and "Fake Model" not in out and "/EVIL/" not in out, out
     # the megabyte of quoted text quotes the pass-open line without being one
     assert ll.scan_log(log)["pass_total"] == 1, out
+
+
+def _needle_names():
+    """The registry's needles by their registry name, for a readable failure."""
+    return {id(v): k for k, v in vars(ll).items()
+            if k.startswith("RE_") and hasattr(v, "pattern")}
+
+
+def test_the_prefix_filter_reads_what_the_walk_reads():
+    """The literal filter drops only needles that would have failed anyway.
+
+    A needle is anchored at `^` and opens with literal text, so a record that
+    does not start with that literal cannot match it - the filter is equivalent
+    to trying every needle, not a heuristic that can miss one. Two things make
+    that true, and both are pinned here: the derived prefix is a literal head
+    of the pattern (so a needle that matches always starts with it), and no
+    needle carries a flag that makes its head non-literal - `re.IGNORECASE`
+    matches `tensor ...` against a `^Tensor` needle whose prefix then fails
+    `startswith`, and `re.VERBOSE` strips the spaces the prefix carries. Either
+    would drop a matching needle silently: no dash, no row.
+    """
+    names = _needle_names()
+    for needle, prefix, _scope, _handler in ll._NEEDLES:
+        name = names.get(id(needle))
+        assert prefix, name                             # a needle with no literal
+        assert needle.pattern.startswith("^" + prefix), name
+        assert not any(c in ll._METACHARS for c in prefix), name
+        assert not needle.flags & ~(re.UNICODE | re.DOTALL), name
+        for msg in CORPUS:
+            if needle.match(msg):
+                assert msg.startswith(prefix), (name, msg)
+
+
+def test_needle_shapes_are_the_stated_set():
+    """Which needles carry `$`, and the ones that deliberately do not.
+
+    A needle with `$` reads a whole record and nothing more; one without it
+    reads a prefix of a longer line. The set is a decision, so it is pinned:
+    adding a `$` to a needle that was reading a prefix stops that needle from
+    reading its record, which is how a row goes missing with no dash to point
+    at - the failure the fit-block reader counts unread rows for. The fit
+    needles are in the same set: `RE_FIT_ROWISH` carries no `$` because a row
+    it cannot read still belongs to the block.
+    """
+    names = _needle_names()
+    needles = [n for n, _s, _h in ll._RECORDS]
+    needles += [v for k, v in vars(ll).items() if k.startswith("RE_FIT")]
+    whole = sorted(names[id(n)] for n in needles if n.pattern.endswith("$"))
+    assert whole == ["RE_BUFFER", "RE_FALLBACK", "RE_FIT_LINE", "RE_FIT_PLAIN",
+                     "RE_KVINDEXER", "RE_KVMMAP", "RE_LAYERNET", "RE_LOADED",
+                     "RE_LORA_BUF", "RE_LORA_COUNT", "RE_LORA_TENSOR",
+                     "RE_MMPROJ_NAME", "RE_MODEL_NAME", "RE_OVERRIDE"]
 
 
 def test_dashes_not_zeros():

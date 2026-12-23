@@ -296,6 +296,16 @@ sized for the worst case.
 - Needles carry their JSON field shape: a verbose log quotes the bare words
   hundreds of times inside prompt text the model echoed, so an unanchored hunt
   for them is unsafe (`test_quoted_patterns_in_noise_are_not_parsed`).
+- A needle's literal prefix is derived from its pattern, never written beside
+  it: `_dispatch` filters the registry on it, which is equivalent to trying
+  every needle because every needle is anchored at `^` and opens with literal
+  text (`test_the_prefix_filter_reads_what_the_walk_reads`). That equivalence
+  needs a literal head: a needle compiled `re.IGNORECASE` or `re.VERBOSE` has a
+  head the filter's `startswith` rejects, so it would drop a record it matches.
+  A source prefix a needle repeats is named once (`SRC_KV`, `SRC_LOAD_TENSORS`,
+  …), and a needle that must not swallow trailing text carries `$` — a set
+  `test_needle_shapes_are_the_stated_set` pins, because adding one stops that
+  needle reading its record.
 - The scan breaks at the load phase and says how far it read: `scan_boundary`
   locates the load phase's `model loaded` line in raw bytes over a read-only
   mapping — never by parsing — and parsing stops at that line, full stop:

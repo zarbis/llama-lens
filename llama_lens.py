@@ -416,46 +416,61 @@ def _stat_key(path: str) -> tuple[int, int] | None:
 # ---------------------------------------------------------------------------
 # Classification
 # ---------------------------------------------------------------------------
+# Every per-block tensor name is `blk.N.<family>`, and thirteen rules below
+# name that shape. One fragment, spelled once: a rule that re-spells it is a
+# rule that can drift from the others when the name shape changes.
+_BLK = r"^blk\.\d+\."
+
+
+def _blk(*families: str) -> "Callable[[str], object]":
+    """Whether a tensor sits in block N under one of these name shapes.
+
+    A family is a literal prefix (`hc_`) or a shape (`ffn_\\w+_exps`); the
+    alternatives are one alternation, not one `re.match` each.
+    """
+    pat = re.compile(_BLK + "(?:" + "|".join(families) + ")")
+    return lambda n: pat.match(n)
+
+
+# The PLE rule needs both a name equality and a block family, so its block
+# half is compiled beside the others rather than inside the rule's lambda.
+PLE_BLOCK = _blk("ple_")
+
+
 _CLASSIFY_RULES = (
     ("Embeddings", lambda n: n in ("token_embd.weight", "token_embd_norm.weight",
                                   "rope_freqs.weight")),
     ("Output", lambda n: n.startswith("output")),
     ("Vision", lambda n: n.startswith("v.")),
     ("Multimodal", lambda n: n.startswith("mm.")),
-    ("HC", lambda n: re.match(r"blk\.\d+\.hc_", n)),
-    ("Attention", lambda n: re.match(r"blk\.\d+\.attn_", n)
-                  or re.match(r"blk\.\d+\.post_attention_norm", n)
-                  or re.match(r"blk\.\d+\.post_ffw_norm", n)),
-    ("SSM", lambda n: re.match(r"blk\.\d+\.ssm_", n)),
-    ("PLE", lambda n: n == "per_layer_token_embd.weight"
-                  or re.match(r"blk\.\d+\.ple_", n)),
-    ("Indexer", lambda n: re.match(r"blk\.\d+\.indexer\.", n)),
-    ("Router/Gate", lambda n: re.match(r"blk\.\d+\.ffn_gate_inp", n)
-                  or re.match(r"blk\.\d+\.ffn_\w+_shexp", n)
-                  or re.match(r"blk\.\d+\.exp_probs_b", n)),
+    ("HC", _blk("hc_")),
+    ("Attention", _blk("attn_", "post_attention_norm", "post_ffw_norm")),
+    ("SSM", _blk("ssm_")),
+    ("PLE", lambda n: n == "per_layer_token_embd.weight" or PLE_BLOCK(n)),
+    ("Indexer", _blk(r"indexer\.")),
+    ("Router/Gate", _blk("ffn_gate_inp", r"ffn_\w+_shexp", "exp_probs_b")),
     # the `_exps` suffix is what names this row, not which projection the name
     # spells: llama.cpp also fuses two of the three expert projections into
     # one tensor (`ffn_gate_up_exps`), and a rule that lists only `down|gate|up`
     # leaves a fused model's largest weights in `Other`. The `_shexp` router
     # names are already taken by the rule above.
-    ("Experts", lambda n: re.match(r"blk\.\d+\.ffn_\w+_exps", n)),
+    ("Experts", _blk(r"ffn_\w+_exps")),
     # the norm layer's gate and down projections are the expert projections
     # gated by the norm's own top-k (a `norm_gate_rank` tensor): the same two
     # projections llama.cpp fuses into `ffn_gate_up_exps`, only named inside
     # the norm layer (`blk.N.ffn_norm_gate_up.weight`,
     # `blk.N.ffn_norm_gate_down.weight`)
-    ("Experts", lambda n: re.match(r"blk\.\d+\.ffn_norm_gate_(up|down)\.weight", n)),
-    ("Dense FFN", lambda n: re.match(r"blk\.\d+\.ffn_(down|gate|up)\.weight", n)
-                  or re.match(r"blk\.\d+\.ffn_norm\.", n)),
-    ("ShortConv", lambda n: re.match(r"blk\.\d+\.shortconv\.", n)),
-    ("Engram", lambda n: re.match(r"blk\.\d+\.engram_", n)),
+    ("Experts", _blk(r"ffn_norm_gate_(up|down)\.weight")),
+    ("Dense FFN", _blk(r"ffn_(down|gate|up)\.weight", r"ffn_norm\.")),
+    ("ShortConv", _blk(r"shortconv\.")),
+    ("Engram", _blk("engram_")),
     # a per-block family like the two above: this GGUF's own names are
     # `loop_q_ctrl_*`, `loop_k_ctrl_*`, `loop_v_ctrl_*`, `loop_msg_query` and
     # `loop_ffn_ctrl_*`, and they appear in every block - a name no rule knows
     # would otherwise bury 156 of this model's tensors in `Other`, which is the
     # row that says "this table predates this name", not "this model is odd".
-    ("Loop", lambda n: re.match(r"blk\.\d+\.loop_", n)),
-    ("MTP", lambda n: re.match(r"blk\.\d+\.nextn\.", n)),
+    ("Loop", _blk("loop_")),
+    ("MTP", _blk(r"nextn\.")),
 )
 
 
@@ -551,16 +566,41 @@ def file_kind(name: str) -> str:
 # debug records echo the server's own HTTP traffic, and that traffic can quote
 # the very lines being searched for; an unanchored search over such records
 # invents load passes, tensor counts and file paths (a log does).
+#
+# Shape: a needle that must not swallow trailing text carries `$`; one that
+# reads a prefix of a longer line does not. Which is which is a decision, not
+# an accident - a needle that gains a `$` is a needle that stops reading a
+# record, so `test_needle_shapes_are_the_stated_set` pins the set.
+#
+# A source prefix is spelled four or five times over, so each is named once:
+# a format change is then a one-line edit, and the same literal is what
+# `_dispatch` filters on (see `_literal_prefix`). No fragment carries trailing
+# whitespace, so every pattern below reads exactly as it did before.
+SRC_KV = r"^llama_kv_cache:"
+SRC_LOAD_TENSORS = r"^load_tensors:"
+SRC_LOAD_MODEL = r"^srv    load_model:"
+SRC_LORA_IMPL = r"^llama_adapter_lora_init_impl:"
+SRC_MODEL_LOADER = r"^llama_model_loader:"
+SRC_PRINT_INFO = r"^print_info:"
+SRC_MTMD_LOADER = r"^mtmd_model_loader:"
+SRC_RECURRENT = r"^llama_memory_recurrent:"
+SRC_HPARAMS = r"^load_hparams:"
+SRC_IMPL = r"^impl:"
+# Every figure a needle reads is `[\d.]+` - MiB, GiB, BPW and the percentages
+# alike. It is permissive on purpose: a figure a needle refuses is a record
+# the row prints a dash for.
+NUM = r"[\d.]+"
+MI_B = "(" + NUM + ") MiB"
 RE_PASS = re.compile(
-    r"^load_tensors: loading model tensors, this can take a while\.\.\."
+    SRC_LOAD_TENSORS + r" loading model tensors, this can take a while\.\.\."
     r" \(load_mode = (\w+)\)")
 RE_LOADED = re.compile(r"^srv  server_run_i: model loaded$")
-RE_HFREF = re.compile(r"^srv    load_model: loading model '([^']+)'")
-RE_LOCAL = re.compile(r"^srv    load_model: local path '([^']+)'")
-RE_MMFILE = re.compile(r"^srv    load_model: loaded multimodal model, '([^']+)'")
+RE_HFREF = re.compile(SRC_LOAD_MODEL + r" loading model '([^']+)'")
+RE_LOCAL = re.compile(SRC_LOAD_MODEL + r" local path '([^']+)'")
+RE_MMFILE = re.compile(SRC_LOAD_MODEL + r" loaded multimodal model, '([^']+)'")
 RE_META = re.compile(
-    r"^llama_model_loader: loaded meta data with (\d+) key-value pairs and (\d+) tensors from (\S+)")
-RE_MULTI_META = re.compile(r"^llama_model_loader: additional (\d+) GGUFs? metadata loaded")
+    SRC_MODEL_LOADER + r" loaded meta data with (\d+) key-value pairs and (\d+) tensors from (\S+)")
+RE_MULTI_META = re.compile(SRC_MODEL_LOADER + r" additional (\d+) GGUFs? metadata loaded")
 # A `--ple` file, or any file this flag appends, is the loader's OWN file: it
 # joins the merged tensor list the `loaded meta data` line counts (the log's
 # `using 1043 registered tensors instead of 1042 declared tensors` says the
@@ -569,19 +609,19 @@ RE_MULTI_META = re.compile(r"^llama_model_loader: additional (\d+) GGUFs? metada
 # stands for them - so this record is the only name a file the loader appended
 # ever gets, and reading nothing from it leaves the model's largest tensor off
 # the table.
-RE_EXTRA_SHARD = re.compile(r"^llama_model_loader: appended extra GGUF shard (\S+)")
-RE_FILESIZE = re.compile(r"^print_info: file size\s+= ([\d.]+) GiB \(([\d.]+) BPW\)")
-RE_FILETYPE = re.compile(r"^print_info: file type\s+= (.+)")
+RE_EXTRA_SHARD = re.compile(SRC_MODEL_LOADER + r" appended extra GGUF shard (\S+)")
+RE_FILESIZE = re.compile(SRC_PRINT_INFO + r" file size\s+= (" + NUM + r") GiB \((" + NUM + r") BPW\)")
+RE_FILETYPE = re.compile(SRC_PRINT_INFO + r" file type\s+= (.+)")
 RE_SYSINFO = re.compile(r"^cmn\s+common_param: system_info:.*CUDA\s*:\s*ARCHS\s*=\s*(\d+)")
 RE_OVERRIDE = re.compile(
-    r"^tensor (\S+) \(([\d.]+) MiB (\w+)\) buffer type overridden to (\S+)$")
+    r"^tensor (\S+) \(" + MI_B + r" (\w+)\) buffer type overridden to (\S+)$")
 RE_FALLBACK = re.compile(
     r"^done_getting_tensors: tensor '(\S+)' \((\w+)\) \(and (\d+) others\) "
     r"cannot be used with preferred buffer type (\S+), using (\S+) instead$")
-RE_LAZY = re.compile(r"^add: tensor (\S+) \(size = ([\d.]+) MiB\) lazy read enabled")
-RE_BUFFER = re.compile(r"^load_tensors:\s+(\S+) model buffer size =\s+([\d.]+) MiB$")
+RE_LAZY = re.compile(r"^add: tensor (\S+) \(size = " + MI_B + r"\) lazy read enabled")
+RE_BUFFER = re.compile(SRC_LOAD_TENSORS + r"\s+(\S+) model buffer size =\s+" + MI_B + "$")
 RE_LAYERNET = re.compile(
-    r"^load_tensors: layer\s+(-?\d+) assigned to device (\S+)(?:, is_swa = \d+)?$")
+    SRC_LOAD_TENSORS + r" layer\s+(-?\d+) assigned to device (\S+)(?:, is_swa = \d+)?$")
 RE_BLK = re.compile(r"^blk\.(\d+)\.")
 # Which nameless (non-block) tensors llama.cpp loads with the OUTPUT layer: its
 # tensor table (src/llama-arch.cpp) says `output.weight` and `output_norm.weight`
@@ -603,10 +643,10 @@ RE_OUTLAYER = re.compile(r"^output(?:_norm|_hc_(?:fn|base|scale|norm|down|up))?\
 RE_INPUT = re.compile(r"^(?:token_embd|position_embd|token_types|value_embd"
                       r"|per_layer_token_embd|mask_embd|masked_embd_(?:centroids|ordering))"
                       r"(?:\.|$)")
-RE_MTMD_NT = re.compile(r"^mtmd_model_loader: n_tensors:\s+(\d+)")
+RE_MTMD_NT = re.compile(SRC_MTMD_LOADER + r" n_tensors:\s+(\d+)")
 RE_KV = re.compile(
-    r"^llama_kv_cache: size =\s+([\d.]+) MiB \(\s*(\d+) cells,\s+(\d+) layers,\s+([\d/]+) seqs\), "
-    r"K \((\w+)\):\s+([\d.]+) MiB, V \((\w+)\):\s+([\d.]+) MiB")
+    SRC_KV + r" size =\s+" + MI_B + r" \(\s*(\d+) cells,\s+(\d+) layers,\s+([\d/]+) seqs\), "
+    r"K \((\w+)\):\s+" + MI_B + r", V \((\w+)\):\s+" + MI_B)
 # The indexer cache's own record (src/llama-memory-hybrid-idx.cpp): the cache
 # it names is the NEXT `size =` record, so this needle reads the row's NAME and
 # nothing else - the cache's cells, quants and bytes are that record's own
@@ -615,8 +655,8 @@ RE_KVINDEXER = re.compile(r"^operator\(\): creating indexer KV cache, size =\s+\
 # The plain-buffer needle must not swallow the file-backed record below: that
 # record has its own needle, and a plain match would count the file's bytes as
 # a device buffer beside the row that already carries them.
-RE_KVBUFFER = re.compile(r"^llama_kv_cache:\s+(?!mmap\s)(\S+) KV buffer size =\s+([\d.]+) MiB")
-RE_KVDEV = re.compile(r"^llama_kv_cache: layer\s+\d+: dev = (\S+)")
+RE_KVBUFFER = re.compile(SRC_KV + r"\s+(?!mmap\s)(\S+) KV buffer size =\s+" + MI_B)
+RE_KVDEV = re.compile(SRC_KV + r" layer\s+\d+: dev = (\S+)")
 # LLAMA_KV_MMAP_DIR (src/llama-kv-cache.cpp): the K/V of the QSA layers sit in
 # a sparse, unlinked file in <dir>, mapped to host memory and used as a CPU
 # buffer. The record states the file's own size - every tensor padded to a
@@ -624,41 +664,43 @@ RE_KVDEV = re.compile(r"^llama_kv_cache: layer\s+\d+: dev = (\S+)")
 # per-layer `dev = ` record above still names the device for those layers: it
 # prints before the in-file decision, so it does not place them.
 RE_KVMMAP = re.compile(
-    r"^llama_kv_cache:\s+mmap KV buffer size =\s+([\d.]+) MiB "
-    r"\((\d+) layers, file-backed in (.+)\)\s*$")
-RE_RECURRED = re.compile(r"^llama_memory_recurrent: size =\s+([\d.]+) MiB")
-RE_RSBUF = re.compile(r"^llama_memory_recurrent:\s+(\S+) RS buffer size =\s+([\d.]+) MiB")
-RE_ROTATION = re.compile(r"^init_rotation:\s+(\S+) rotation buffer size =\s+([\d.]+) MiB")
-RE_COMPUTE = re.compile(r"^sched_reserve:\s+(\S+) compute buffer size =\s+([\d.]+) MiB")
+    SRC_KV + r"\s+mmap KV buffer size =\s+" + MI_B +
+    r" \((\d+) layers, file-backed in (.+)\)\s*$")
+RE_RECURRED = re.compile(SRC_RECURRENT + r" size =\s+" + MI_B)
+RE_RSBUF = re.compile(SRC_RECURRENT + r"\s+(\S+) RS buffer size =\s+" + MI_B)
+RE_ROTATION = re.compile(r"^init_rotation:\s+(\S+) rotation buffer size =\s+" + MI_B)
+RE_COMPUTE = re.compile(r"^sched_reserve:\s+(\S+) compute buffer size =\s+" + MI_B)
 # The nextn/MTP hidden-state rows: llama.cpp allocates them in their own ggml
 # context (`ctx_h_nextn_dev`, inside `h_nextn_dev_alloc`, src/llama-context.cpp)
 # on the model's output device (`h_nextn_dev_dev = model.dev_output()`) for the
 # TARGET context, and the draft reads them, so they sit in no fit block column
 # and no other row counts them.
-RE_NEXTN = re.compile(r"^h_nextn_dev_alloc:\s+(\S+) h_nextn buffer size =\s+([\d.]+) MiB")
+RE_NEXTN = re.compile(r"^h_nextn_dev_alloc:\s+(\S+) h_nextn buffer size =\s+" + MI_B)
 RE_MOE = re.compile(
-    r"^impl:\s+(\S+) MoE cache size =\s+([\d.]+) MiB for ([\d.]+) MiB of host experts, "
-    r"(\d+)% of the misses on the CPU")
+    SRC_IMPL + r"\s+(\S+) MoE cache size =\s+" + MI_B + r" for " + MI_B +
+    r" of host experts, (\d+)% of the misses on the CPU")
 RE_MOE_GROUP = re.compile(
-    r"^impl:\s*(\d+) layers, (\w+):\s+(\d+) slots \(([\d.]+)%, ([\d.]+) tokens worth\)")
-RE_OFFLOAD = re.compile(r"^load_tensors: offloaded (\d+)/(\d+) layers to GPU")
+    SRC_IMPL + r"\s*(\d+) layers, (\w+):\s+(\d+) slots \((" + NUM + r")%, (" + NUM +
+    r") tokens worth\)")
+RE_OFFLOAD = re.compile(SRC_LOAD_TENSORS + r" offloaded (\d+)/(\d+) layers to GPU")
 RE_MTMD_TOTAL = re.compile(
-    r"^srv    load_model: \[mtmd\] estimated worst-case memory usage of mmproj is ([\d.]+) MiB")
-RE_MTMD_ADD = re.compile(r"^srv    load_model: \[mtmd\] adding ([\d.]+) MiB to fit_params_target for device (\S+)")
-RE_MTMD_COMPUTE = re.compile(r"^mtmd_context:\s+(\S+) compute buffer size =\s+([\d.]+) MiB")
-RE_HPARAMS_SIZE = re.compile(r"^load_hparams: model size:\s+([\d.]+) MiB")
-RE_HPARAMS_META = re.compile(r"^load_hparams: metadata size:\s+([\d.]+) MiB")
-RE_MTMD_TENSORS = re.compile(r"^load_tensors: loaded (\d+) tensors from (\S+)")
+    SRC_LOAD_MODEL + r" \[mtmd\] estimated worst-case memory usage of mmproj is " + MI_B)
+RE_MTMD_ADD = re.compile(SRC_LOAD_MODEL + r" \[mtmd\] adding " + MI_B +
+                         r" to fit_params_target for device (\S+)")
+RE_MTMD_COMPUTE = re.compile(r"^mtmd_context:\s+(\S+) compute buffer size =\s+" + MI_B)
+RE_HPARAMS_SIZE = re.compile(SRC_HPARAMS + r" model size:\s+" + MI_B)
+RE_HPARAMS_META = re.compile(SRC_HPARAMS + r" metadata size:\s+" + MI_B)
+RE_MTMD_TENSORS = re.compile(SRC_LOAD_TENSORS + r" loaded (\d+) tensors from (\S+)")
 RE_DRAFT_CTX = re.compile(r"^common_speculative_init_result: creating MTP draft context against the target model")
 RE_DRAFT_IMPL = re.compile(r"^spec common_specu: adding speculative implementation '([^']+)'")
 RE_LORA_LOAD = re.compile(r"^llama_adapter_lora_init: loading lora adapter from '([^']+)'")
 RE_LORA_TENSOR = re.compile(
-    r"^llama_adapter_lora_init_impl: lora for '([^']+)'\s*->\s*'([^']+)'\s*$")
+    SRC_LORA_IMPL + r" lora for '([^']+)'\s*->\s*'([^']+)'\s*$")
 RE_LORA_BUF = re.compile(
-    r"^llama_adapter_lora_init_impl:\s+(\S+) LoRA buffer size =\s+([\d.]+) MiB\s*$")
-RE_LORA_COUNT = re.compile(r"^llama_adapter_lora_init_impl: loaded (\d+) tensors from lora file\s*$")
-RE_MMPROJ_NAME = re.compile(r"^mtmd_model_loader: model name:\s+(.+)$")
-RE_MODEL_NAME = re.compile(r"^llama_model_loader: model name:\s+(.+)$")
+    SRC_LORA_IMPL + r"\s+(\S+) LoRA buffer size =\s+" + MI_B + r"\s*$")
+RE_LORA_COUNT = re.compile(SRC_LORA_IMPL + r" loaded (\d+) tensors from lora file\s*$")
+RE_MMPROJ_NAME = re.compile(SRC_MTMD_LOADER + r" model name:\s+(.+)$")
+RE_MODEL_NAME = re.compile(SRC_MODEL_LOADER + r" model name:\s+(.+)$")
 # The plain-text fit breakdown block: one line per device, the compute
 # value the Compute Buffer row reads. The JSONL shape is a single record;
 # the plain-text shape is a multi-line block. Two spellings of the block
@@ -1251,13 +1293,41 @@ _RECORDS: tuple[tuple["re.Pattern", str, Callable], ...] = (
 )
 
 
+# A needle is anchored at `^` and opens with literal text, so a msg that does
+# not start with that literal cannot match it: filtering the walk on the
+# literal is exactly equivalent to trying every needle, and it is what keeps a
+# log's chatter cheap. The literal is derived from the pattern, never written
+# beside it, so no key can drift from its needle.
+_METACHARS = "\\^$.|*+?()[]{}"
+
+
+def _literal_prefix(needle: "re.Pattern") -> str:
+    """The needle's leading literal text, up to its first metacharacter."""
+    src = needle.pattern
+    if src.startswith("^"):
+        src = src[1:]
+    out = []
+    for ch in src:
+        if ch in _METACHARS:
+            break
+        out.append(ch)
+    return "".join(out)
+
+
+_NEEDLES: tuple[tuple["re.Pattern", str, str, Callable], ...] = tuple(
+    (needle, _literal_prefix(needle), scope, handler)
+    for needle, scope, handler in _RECORDS)
+
+
 def _dispatch(msg: str, st: _ScanState):
     """Walk the record registry; the first needle whose handler takes the
     record consumes it. A handler that returns False - the -hf reference
     without a repo shape - declines the record and the walk goes on. Every
     non-boundary record lands in the current pass' bucket whether or not a
     needle read it - the pass exists from its first record on."""
-    for needle, scope, handler in _RECORDS:
+    for needle, prefix, scope, handler in _NEEDLES:
+        if prefix and not msg.startswith(prefix):
+            continue
         m = needle.match(msg)
         if m is None:
             continue
