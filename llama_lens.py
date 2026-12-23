@@ -20,6 +20,16 @@ figure and takes the placement of that cache's own labels. The `operator():
 creating indexer KV cache` record names the cache that follows it as the K-only
 indexer, so its row says so.
 
+The MoE cache folds into the TENSORS `Experts` row: its bytes are the experts'
+own, held on the device, so a root row beside them would print the same
+experts twice - a run with no `Experts` category keeps the standalone row. The
+host RAM tier (`impl: <buf> MoE host cache size`, stated whether
+`--moe-cache-host-mib` was given by hand or picked by `--moe-cache-fit`) says
+how much of the tensors' non-device bytes stay in RAM; the rest is read from the
+model files, so a lazy-read run moves bytes from DISK to RAM and an overridden
+one moves them the other way. The tier record is per context, so the last figure
+each device printed is what the row reads.
+
 Usage:
     python3 llama_lens.py [--color on|off] [--header on|off] [--footer on|off]
                              [--source on|off]
@@ -682,6 +692,13 @@ RE_MOE = re.compile(
 RE_MOE_GROUP = re.compile(
     SRC_IMPL + r"\s*(\d+) layers, (\w+):\s+(\d+) slots \((" + NUM + r")%, (" + NUM +
     r") tokens worth\)")
+# The host RAM tier between the MoE cache and the model files
+# (--moe-cache-host-mib): the MiB of the host experts a load keeps resident in
+# host memory. A record either flag states - the fit picks it when one is not
+# given, and `common_moe_cache_fit` prints what it picked - so this record is
+# the one that reads the tier, whether it was picked or given by hand. The tail
+# states how much of it is pageable, which the row does not read.
+RE_MOE_HOST = re.compile(SRC_IMPL + r"\s+(\S+) MoE host cache size =\s+" + MI_B)
 RE_OFFLOAD = re.compile(SRC_LOAD_TENSORS + r" offloaded (\d+)/(\d+) layers to GPU")
 RE_MTMD_TOTAL = re.compile(
     SRC_LOAD_MODEL + r" \[mtmd\] estimated worst-case memory usage of mmproj is " + MI_B)
@@ -949,7 +966,9 @@ def scan_boundary(path: str) -> int | None:
     (common/log.cpp, `set_file`) - so the first load phase is the only one:
     a log assembled by appending runs (`llama-server >> run.log`) is outside
     this tool, and its frame reports the first run; the header's `parsed X%`
-    line is the tell, at ~1% for a log cut that early.
+    line is the tell, at ~1% for a log cut that early - a fraction of the file's
+    BYTES, since `boundary` is a byte offset and counting the records past it
+    would decode the very chatter this stop exists to skip.
     A JSONL log's echoes are escaped inside one record, so the last
     `model loaded` (`rfind`) is the last genuine load, including a
     second run appended to the log.
@@ -991,7 +1010,7 @@ def _new_bucket():
         "buffers": {}, "buffer_counts": {}, "layers": {},
         "kv_seq": [], "recurrent": [], "rs_buffer": [],
         "rotation": [], "compute": [], "nextn": [], "ctx": 0, "moe": None,
-        "moe_groups": [],
+        "moe_groups": [], "moe_host": [],
         "offload": None, "mtmd_hparams": None, "mtmd_compute": None,
         "mtmd_tensors": None, "mtmd_add": None, "mtmd_nt": None,
         "lora_path": None, "lora_tensors": [], "lora_buf": [], "lora_count": None,
@@ -1161,6 +1180,14 @@ def _h_moe(m, b, w): b["moe"] = {"device": m.group(1), "cache_mib": float(m.grou
 def _h_moe_group(m, b, w): b["moe_groups"].append({"layers": int(m.group(1)), "quant": m.group(2),
                                                    "slots": int(m.group(3)), "pct": float(m.group(4)),
                                                    "tokens": float(m.group(5))})
+
+
+def _h_moe_host(m, b, w):
+    # kept per device: the line repeats once per context that builds a cache,
+    # and a tensor-split run states one figure per device (see `_host_tier`)
+    b["moe_host"].append((m.group(1), float(m.group(2))))
+
+
 def _h_offload(m, b, w): b["offload"] = (int(m.group(1)), int(m.group(2)))
 def _h_mtmd_total(m, b, w): w["mtmd_total"] = float(m.group(1))
 
@@ -1276,6 +1303,7 @@ _RECORDS: tuple[tuple["re.Pattern", str, Callable], ...] = (
     (RE_NEXTN, "pass", _h_nextn),
     (RE_MOE, "pass", _h_moe),
     (RE_MOE_GROUP, "pass", _h_moe_group),
+    (RE_MOE_HOST, "pass", _h_moe_host),
     (RE_OFFLOAD, "pass", _h_offload),
     (RE_MTMD_TOTAL, "pass", _h_mtmd_total),
     (RE_MTMD_ADD, "pass", _h_mtmd_add),
@@ -1360,7 +1388,9 @@ def _scan_records(path: str):
     log-level facts and the per-file model figures, `passes` is the list of
     per-pass buckets (index 0 is the pre-load pass), `boundary` is the byte
     offset the scan stopped at (None = the whole file), and `kept`/`n_rec`
-    are the counts the caller prints.
+    count the records it kept and the one it stopped on - the scan's own seam,
+    not a printed figure: the header's `parsed X%` line is the byte fraction of
+    `boundary`, because a count from this loop is ~100% by construction.
     """
     whole: dict = {
         "hf_ref": None, "local_paths": [], "mmproj_paths": [],
@@ -2020,6 +2050,58 @@ def _tensor_categories(gguf_tensors, placed, gguf_fields):
     return categories
 
 
+def _fold_moe(categories: dict, moe: dict | None, placed: dict) -> None:
+    """Fold the MoE cache and the host tier into the `Experts` row.
+
+    Both are the experts' own bytes held somewhere else: the cache is a copy of
+    them on the device, and the tier is the part a load keeps resident in host
+    memory (the rest is read from the model files on demand). So the tier says
+    how much of the tensors' non-device bytes are RAM rather than DISK - which
+    is why a run whose experts are lazy-read moves bytes from DISK to RAM, and a
+    run whose experts are overridden to CUDA_Host moves them the other way - and
+    then the cache adds its bytes where its device sits.
+
+    The tier is read BEFORE the cache is folded in: the pool is what the tensors
+    cost, and a pool that held a CUDA_Host cache's bytes would move that
+    resident allocation into DISK whenever the tier is the smaller figure.
+
+    A run with no `Experts` category keeps its own `MoE CACHE` row: the cache
+    never vanishes for want of a category to fold into.
+    """
+    cat = categories.get("Experts")
+    if not cat:
+        return
+    pool = cat["host_bytes"] + cat["disk_bytes"]
+    tier = _host_tier(placed)
+    if tier and pool:
+        keep = min(int(tier * MIB), pool)
+        cat["host_bytes"], cat["disk_bytes"] = keep, pool - keep
+    if moe and moe.get("cache_mib"):
+        _add_bytes(cat, moe["cache_mib"], place_of(moe["device"]))
+
+
+def _host_tier(placed: dict) -> float:
+    """The run's host tier: the last figure each device printed, summed.
+
+    The record is printed once per context that builds a cache, so a speculative
+    run states one device's figure twice - the same reading of a per-context
+    record that `_recur_total` makes, and adding the list would print the tier
+    doubled.
+    """
+    by_dev: dict = {}
+    for label, mib in placed.get("moe_host") or []:
+        by_dev[label] = mib
+    return sum(by_dev.values())
+
+
+def _add_bytes(d: dict, mib: float, where: str | None) -> None:
+    """Add a figure to one category's Total and to the column its place names."""
+    nbytes = int(mib * MIB)
+    d["total_bytes"] += nbytes
+    if where in ("device", "host", "disk"):
+        d[where + "_bytes"] += nbytes
+
+
 def _recur_total(chosen: dict):
     """The run's recurrent-state figure, summed over the contexts that state one."""
     by_ctx: dict = {}
@@ -2245,6 +2327,7 @@ def gather_facts(L, resolved: Resolved, headers: Headers) -> Facts:
 
     # ---- tensor placement, from the pass that loaded the model ---------------
     categories = _tensor_categories(gguf_tensors, placed, gguf_fields)
+    _fold_moe(categories, placed.get("moe"), placed)
     tensors = _tensor_sums(categories)
 
     ctx = _context_rows(chosen, whole)
@@ -2328,9 +2411,16 @@ def _log_lines(L: dict, placed: dict) -> tuple:
            % (log_stats["path"], log_stats["bytes"] / MIB,
               time.strftime("%Y-%m-%d %H:%M",
                             time.localtime(log_stats["mtime"])))]
-    pct = (100.0 * log_stats["records"] / log_stats["total"]
-           if log_stats["total"] else 0.0)
-    out.append("          parsed %.0f%% of records" % pct)
+    # How much of the FILE the scan read. Counting records instead would mean
+    # decoding the chatter the stop exists to avoid, and a count taken over the
+    # scan's own loop is always ~100%: the walk stops at its first unread record,
+    # so it sees exactly one more record than it keeps. The byte offset of the
+    # load phase's `model loaded` line is already known, and it is the fraction
+    # a reader needs - the appended-run log that cuts at 1% says so here.
+    read = (log_stats["bytes"] if log_stats["boundary"] is None
+            else log_stats["boundary"])
+    pct = 100.0 * read / log_stats["bytes"] if log_stats["bytes"] else 0.0
+    out.append("          parsed %.0f%% of the log's bytes" % pct)
     off = placed.get("offload")
     mode = placed.get("load_mode")
     out.append("Load:     %s%s" % (
@@ -2788,6 +2878,11 @@ def _tensors_block(facts):
 def _moe_block(facts):
     moe = facts["moe"]
     if not (moe and moe["cache_mib"]):
+        return None
+    # The cache folds into the `Experts` row when that category exists: its
+    # bytes are the experts' own, held on the device, so a row beside it would
+    # print the same experts twice.
+    if facts["categories"].get("Experts"):
         return None
     where = place_of(moe["device"])
     # The host-experts figure this ratio is taken against is the `Experts`

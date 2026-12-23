@@ -312,6 +312,7 @@ CORPUS = [
     "impl: CUDA_Host MoE cache size = 100.00 MiB for 200.00 MiB of host experts,"
     " 50% of the misses on the CPU",
     "impl: 12 layers, CUDA_Host: 8 slots (50.00%, 100.00 tokens worth)",
+    "impl:  CUDA_Host MoE host cache size = 512.00 MiB, 0.00 MiB of it pageable",
     "mtmd_model_loader: n_tensors: 40",
     "mtmd_context: CUDA0 compute buffer size = 20.00 MiB",
     "load_hparams: model size: 4000.00 MiB",
@@ -1050,9 +1051,9 @@ def test_the_models_tensors_are_placed_by_the_pass_that_loaded_them():
     them for the model's bytes places every figure the second pass states. A
     real log did exactly that: its Experts row read 44.62 GiB in VRAM while the
     pass that loaded the model stated those bytes on CUDA_Host. The model's
-    placements, its MoE cache line and the header's `Buffers:` line all come
-    from the pass that loaded the model; the contexts' rows still read the
-    merged pair.
+    placements, its MoE cache line - folded into the Experts row - and the
+    header's `Buffers:` line all come from the pass that loaded the model; the
+    contexts' rows still read the merged pair.
     """
     a = make_gguf(tmp("place_a.gguf"),
                   [("blk.0.ffn_down_exps.weight", (512, 1048576), I8, 0)])  # 0.50 GiB
@@ -1085,15 +1086,166 @@ def test_the_models_tensors_are_placed_by_the_pass_that_loaded_them():
     out = run_budget(log, [], ["--header", "on"])
     rows = table_cells(out)
     exp = rows["Experts"]
-    assert num(exp, "RAM GiB") == 0.50, ("the model's own override places it", out)
-    assert num(exp, "VRAM GiB") is None, ("the second pass's layer record does not", out)
-    moe = rows["MoE CACHE"]
-    assert num(moe, "RAM GiB") == 0.25, ("the model pass's MoE line places it", out)
-    assert num(moe, "VRAM GiB") is None, ("the second pass's MoE line does not", out)
+    assert num(exp, "RAM GiB") == 0.75, (
+        "the model's override and its cache line both place it", out)
+    assert num(exp, "VRAM GiB") is None, ("the second pass's records do not", out)
+    assert "MoE CACHE" not in rows, ("the cache folds into the row", out)
     lines = out.splitlines()
     assert any("CUDA_Host 0.50 GiB" in l for l in lines), out   # the model pass's buffers
     assert not any("CUDA0 1.00 GiB" in l for l in lines), \
         "the header read the second model's buffers:\n%s" % out
+
+
+def test_the_host_tier_splits_the_experts_between_ram_and_disk():
+    """The tier record says how much of the host experts stay in RAM.
+
+    The experts of a lazy-read run sit in DISK today, and the record names the
+    part a load keeps resident: those bytes move to RAM and the rest stay in the
+    files. The figure is the record's own - `--moe-cache-host-mib` given by hand
+    prints exactly this line, and so does a `--moe-cache-fit` that picked one -
+    so no cell is derived and the row raises no footnote item. The cache folds
+    into the same row beside it.
+    """
+    shard = make_gguf(tmp("tier.gguf"),
+                      [("blk.0.ffn_down_exps.weight", (1024, 1048576), I8, 0)])
+    log = make_log_lines(tmp("tier.log"), [
+        LOAD_PASS_MMAP,
+        'add: tensor blk.0.ffn_down_exps.weight (size = 1024.00 MiB) lazy read enabled',
+        'impl:      CUDA0 MoE cache size =  256.00 MiB for 1024.00 MiB of host experts,'
+        ' 0% of the misses on the CPU',
+        'impl:  CUDA_Host MoE host cache size =  512.00 MiB, 0.00 MiB of it pageable',
+        'load_tensors:        CUDA0 model buffer size =   256.00 MiB',
+        MODEL_LOADED,
+    ])
+    all_rows, _roots = rows_for(log, [shard])
+    exp = row_named(all_rows, "Experts")
+    assert _num(exp.ram) == 0.50, ("the tier's own figure", exp)
+    assert _num(exp.disk) == 0.50, ("the rest stays in the files", exp)
+    assert _num(exp.vram) == 0.25, ("the cache folds into this row", exp)
+    assert _num(exp.total) == 1.25, exp
+    assert not any(r.name.strip() == "MoE CACHE" for r in all_rows), \
+        ("the cache folded into the row", all_rows)
+
+
+def test_the_host_tier_moves_overridden_experts_to_disk():
+    """The same record, on a run whose experts are overridden to CUDA_Host.
+
+    Those bytes print in RAM today, and the tier says only part of them is
+    resident: the remainder moves to DISK. Both directions are one rule over the
+    category's non-device bytes, so neither record's shape decides it.
+    """
+    shard = make_gguf(tmp("ovr.gguf"),
+                      [("blk.0.ffn_down_exps.weight", (1024, 1048576), I8, 0)])
+    log = make_log_lines(tmp("ovr.log"), [
+        LOAD_PASS_DIO,
+        'tensor blk.0.ffn_down_exps.weight (1024.00 MiB iq2_xs)'
+        ' buffer type overridden to CUDA_Host',
+        'impl:  CUDA_Host MoE host cache size =  512.00 MiB',
+        'load_tensors:    CUDA_Host model buffer size =  512.00 MiB',
+        MODEL_LOADED,
+    ])
+    all_rows, _roots = rows_for(log, [shard])
+    exp = row_named(all_rows, "Experts")
+    assert _num(exp.ram) == 0.50, exp
+    assert _num(exp.disk) == 0.50, exp
+
+
+def test_a_tier_no_bigger_than_the_experts_splits_nothing():
+    """A tier that covers the whole pool leaves every byte where it was."""
+    shard = make_gguf(tmp("full.gguf"),
+                      [("blk.0.ffn_down_exps.weight", (1024, 1048576), I8, 0)])
+    log = make_log_lines(tmp("full.log"), [
+        LOAD_PASS_MMAP,
+        'add: tensor blk.0.ffn_down_exps.weight (size = 1024.00 MiB) lazy read enabled',
+        'impl:  CUDA_Host MoE host cache size = 4096.00 MiB',
+        MODEL_LOADED,
+    ])
+    all_rows, _roots = rows_for(log, [shard])
+    exp = row_named(all_rows, "Experts")
+    assert _num(exp.ram) == 1.00, ("clamped to the pool", exp)
+    assert _num(exp.disk) is None, exp
+
+
+def test_no_tier_record_leaves_the_experts_whole():
+    """A run with no tier states no split, so nothing moves."""
+    shard = make_gguf(tmp("notier.gguf"),
+                      [("blk.0.ffn_down_exps.weight", (1024, 1048576), I8, 0)])
+    log = make_log_lines(tmp("notier.log"), [
+        LOAD_PASS_MMAP,
+        'add: tensor blk.0.ffn_down_exps.weight (size = 1024.00 MiB) lazy read enabled',
+        'impl:      CUDA0 MoE cache size =  256.00 MiB for 1024.00 MiB of host experts,'
+        ' 0% of the misses on the CPU',
+        MODEL_LOADED,
+    ])
+    all_rows, _roots = rows_for(log, [shard])
+    exp = row_named(all_rows, "Experts")
+    assert _num(exp.ram) is None, exp
+    assert _num(exp.disk) == 1.00, exp
+    assert _num(exp.vram) == 0.25, ("the cache still folds in", exp)
+
+
+def test_a_tier_record_repeated_per_context_counts_once():
+    """The tier is printed once per context, so its list is not a sum.
+
+    A speculative run builds a cache per context and states the same device's
+    figure twice. Adding the list would print the tier doubled and move bytes
+    into RAM that the run never pins, so the row reads the last figure each
+    device printed.
+    """
+    shard = make_gguf(tmp("twice.gguf"),
+                      [("blk.0.ffn_down_exps.weight", (1024, 1048576), I8, 0)])
+    tier = 'impl:  CUDA_Host MoE host cache size =  512.00 MiB'
+    log = make_log_lines(tmp("twice.log"), [
+        LOAD_PASS_MMAP,
+        'add: tensor blk.0.ffn_down_exps.weight (size = 1024.00 MiB) lazy read enabled',
+        tier,
+        'common_speculative_init_result: creating MTP draft context against the target model',
+        tier,
+        MODEL_LOADED,
+    ])
+    all_rows, _roots = rows_for(log, [shard])
+    exp = row_named(all_rows, "Experts")
+    assert _num(exp.ram) == 0.50, ("the tier once, not twice", exp)
+    assert _num(exp.disk) == 0.50, exp
+
+
+def test_a_host_cache_beside_a_tier_stays_in_ram():
+    """The pool is what the tensors cost, not what the cache added to it.
+
+    A cache on CUDA_Host is a resident allocation. Folding it in first would
+    put its bytes in the pool, and a smaller tier would then relocate the
+    cache's own bytes into DISK - a resident allocation printed as file pages.
+    """
+    shard = make_gguf(tmp("hostc.gguf"),
+                      [("blk.0.ffn_down_exps.weight", (1024, 1048576), I8, 0)])
+    log = make_log_lines(tmp("hostc.log"), [
+        LOAD_PASS_MMAP,
+        'add: tensor blk.0.ffn_down_exps.weight (size = 1024.00 MiB) lazy read enabled',
+        'impl:  CUDA_Host MoE cache size =  256.00 MiB for 1024.00 MiB of host experts,'
+        ' 0% of the misses on the CPU',
+        'impl:  CUDA_Host MoE host cache size =  512.00 MiB',
+        MODEL_LOADED,
+    ])
+    all_rows, _roots = rows_for(log, [shard])
+    exp = row_named(all_rows, "Experts")
+    assert _num(exp.ram) == 0.75, ("the tier's 0.50 plus the cache's 0.25", exp)
+    assert _num(exp.disk) == 0.50, exp
+    assert _num(exp.total) == 1.25, exp
+
+
+def test_a_cache_with_no_experts_category_keeps_its_own_row():
+    """The fold needs a category to fold into; the cache never vanishes."""
+    shard = make_gguf(tmp("nocat.gguf"),
+                      [("blk.0.attn_k.weight", (512, 256), I8, 0)])
+    log = make_log_lines(tmp("nocat.log"), [
+        LOAD_PASS_MMAP,
+        'impl:      CUDA0 MoE cache size =  256.00 MiB for 1024.00 MiB of host experts,'
+        ' 0% of the misses on the CPU',
+        MODEL_LOADED,
+    ])
+    all_rows, _roots = rows_for(log, [shard])
+    moe = row_named(all_rows, "MoE CACHE")
+    assert _num(moe.vram) == 0.25, moe
 
 
 def test_chatter_after_the_load_marker_is_not_parsed():
@@ -1119,6 +1271,30 @@ def test_chatter_after_the_load_marker_is_not_parsed():
     assert _num(att.vram) == 0.25, ("the post-load CPU record did not"
                                     " repartition it", att)
     assert _num(att.ram) is None, att
+
+
+def test_the_parsed_line_reports_the_bytes_the_scan_read():
+    """The header's fraction is of the file's bytes, so it can tell the truth.
+
+    A scan that stops at the load phase keeps every record it walks, so a
+    percentage taken from its own loop is ~100% however early it stopped: the
+    walk sees exactly one more record than it keeps, and the `parsed …` line the
+    docs point a reader at - an appended-run log cut at 1% - would print 100%
+    for it. `scan_boundary` already returns a byte offset, and counting the
+    records past it would decode the very chatter the stop exists to skip.
+    """
+    chatter = ["srv  update_slots: all slots are idle"] * 400
+    shard = make_gguf(tmp("pct.gguf"),
+                      [("blk.0.attn_q.weight", (256, 1024), I8, 0)])
+    log = make_log_lines(tmp("pct.log"),
+                         [LOAD_PASS_MMAP, MODEL_LOADED] + chatter,
+                         levels=["info", "info"] + ["debug"] * len(chatter))
+    stats = ll.scan_log(log)["log"]
+    want = 100.0 * stats["boundary"] / stats["bytes"]
+    assert want < 5.0, ("the load phase is a sliver of this log", stats)
+    out = run_budget(log, [shard], ["--header", "on"])
+    line = [l for l in out.splitlines() if "parsed" in l][0]
+    assert line.strip() == "parsed %.0f%% of the log's bytes" % want, out
 
 
 def test_a_second_run_reopens_the_scan():
@@ -2423,10 +2599,10 @@ def test_a_colored_plain_log_parses_the_same_facts():
     \x1b[34m, so the `<timestamp> <level> ` shape a record test wants only
     appears once `_strip_ansi` has run. Testing that shape against the raw
     line drops EVERY line of such a log: the frame then prints an empty
-    table - every log-sourced cell a dash, `parsed 0% of records`, exit 0 -
-    for the very format `_strip_ansi` documents. The fit block is in here
-    for the same reason: its header line carries codes, and its device
-    lines are continuation lines the block reader strips for itself.
+    table - every log-sourced cell a dash, exit 0 - for the very format
+    `_strip_ansi` documents. The fit block is in here for the same reason:
+    its header line carries codes, and its device lines are continuation
+    lines the block reader strips for itself.
     """
     msgs = [
         'load_tensors: loading model tensors, this can take a while... (load_mode = mmap)',

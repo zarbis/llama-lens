@@ -73,10 +73,13 @@ sized for the worst case.
   its cells are its children's cells, and the children name the sources. A leaf
   row always names its own, including a row the fold left alone.
   (`test_rows_with_sub_rows_state_no_source`.)
-- Root rows are whole line items counted once: `MoE CACHE` sits beside `Experts`,
-  `TOTAL` sums the root rows. A parent sums its children **in bytes, never by
-  adding rounded GiB cells**, so rounding happens once — a parent can print a
-  cent above or below its printed children.
+- Root rows are whole line items counted once, and `TOTAL` sums the root rows.
+  A parent sums its children **in bytes, never by adding rounded GiB cells**, so
+  rounding happens once — a parent can print a cent above or below its printed
+  children. The one exception is the MoE cache: its bytes are the experts' own,
+  so they fold into the `Experts` row and `MoE CACHE` stops being a root row —
+  a run with no `Experts` category keeps it (see *Per-context and per-file
+  records* below).
 - A placement cell no record supports stays `-`, unless the `load_mode`
   derivation places it — that cell is labelled `(N derived)` in the row's Source
   cell. The row's Source cell says how many of its tensors *were* placed. A
@@ -98,6 +101,36 @@ sized for the worst case.
   `test_a_dash_marks_no_column_and_carries_nothing_up`.)
 - The dynamic remainder — attention f16, matmul temps, 1.05× overhead,
   `n_tok`-dependent buffers — stays grey: **no row**.
+
+**The MoE cache and the host tier.**
+
+- The cache folds into the `Experts` row: `impl: <buf> MoE cache size` adds its
+  bytes where its device sits, and `MoE CACHE` prints as a root row only when the
+  run has no `Experts` category to fold into (`test_a_cache_with_no_experts_
+  category_keeps_its_own_row`). `TOTAL` is unchanged either way — the bytes were
+  already counted once.
+- `impl: <buf> MoE host cache size` is the host RAM tier, stated whether
+  `--moe-cache-host-mib` was given by hand or picked by `--moe-cache-fit`, so it
+  is the record that reads the tier — the fit block's own line is never read, and
+  reading its `0` for a run whose experts are pinned would move every pinned byte
+  to DISK. It says how much of the tensors' **non-device** bytes stay in RAM; the
+  rest is read from the model files. One rule covers both shapes: a lazy-read run
+  moves bytes DISK → RAM, an overridden-to-CUDA_Host run moves them RAM → DISK,
+  and a tier no bigger than the pool clamps
+  (`test_the_host_tier_splits_the_experts_between_ram_and_disk`,
+  `test_the_host_tier_moves_overridden_experts_to_disk`,
+  `test_a_tier_no_bigger_than_the_experts_splits_nothing`,
+  `test_no_tier_record_leaves_the_experts_whole`).
+- The tier is a per-context record, so its figure is **the last one each device
+  printed, summed over devices** — a speculative run states it once per context
+  (`test_a_tier_record_repeated_per_context_counts_once`). The split is read
+  **before** the cache is folded in: the pool is what the tensors cost, so a
+  CUDA_Host cache's resident bytes are never relocated into DISK by a smaller
+  tier (`test_a_host_cache_beside_a_tier_stays_in_ram`).
+- Both figures are record-stated: no `<=`, no derived label, no footnote item.
+  The folded cache is a separate allocation, so the `Experts` row's placement sum
+  runs **above** the header's `Buffers:` line by exactly the cache — that is the
+  reconciliation the doc's cross-check table works out.
 
 **Row titles and columns.**
 
@@ -316,11 +349,13 @@ sized for the worst case.
   with `fopen(path, "w")` (`common/log.cpp`, `set_file`), so the first load
   phase is the only one. A plain log assembled by appending runs
   (`llama-server >> run.log`) is out of scope, and its frame reports the first
-  run — the header's `parsed …` line, at ~1% of a log cut that early, is the
-  tell. A JSONL log uses the last `model loaded` (`rfind`), whose echoes are
-  escaped inside one record. The fit breakdown a compute row falls back to is
-  the last one the load phase prints; a breakdown after `model loaded` (the
-  shutdown one) is not read.
+  run — the header's `parsed …` line is the tell, and it is a **byte** fraction
+  (`boundary / size`), so a log cut at 1% prints 1%: a count taken over the
+  scan's own loop is ~100% by construction, because the walk stops at its first
+  unread record and so sees exactly one more record than it keeps. A JSONL log
+  uses the last `model loaded` (`rfind`), whose echoes are escaped inside one
+  record. The fit breakdown a compute row falls back to is the last one the load
+  phase prints; a breakdown after `model loaded` (the shutdown one) is not read.
 - A plain-text line is a record only in its own shape: after the ANSI codes are
   stripped it must read `<timestamp> <level> <msg>` and its timestamp must not
   go backwards. Strip first, always — a colored log's line opens with its
@@ -334,10 +369,10 @@ sized for the worst case.
 **Frames.**
 
 - A frame printed with `--header on` names the input it read — the `Log:` line
-  (file, size, mtime) and its `parsed …` continuation (what fraction of the log's
-  records the scan read) — and two frames are comparable only when those lines
-  match. A live log grows and is truncated between runs, so quote a figure from
-  a render, never from memory.
+  (file, size, mtime) and its `parsed …` continuation (what fraction of the
+  log's BYTES the scan read) — and two frames are comparable only when those
+  lines match. A live log grows and is truncated between runs, so quote a figure
+  from a render, never from memory.
 - The GGUF reader is inlined: `parse_gguf_header`, `_parse_gguf_buffer`,
   `locate_gguf_split` and the enum constants live at the top of
   `llama_lens.py`.
