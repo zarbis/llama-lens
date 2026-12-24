@@ -104,6 +104,19 @@ sits next to a live VRAM reading.
 
 ---
 
+## The DRAFT / 2ND MODEL row
+
+| Fact | Value | Source (symbol) |
+|---|---|---|
+| what it is | a separate second GGUF, with its own file total and tensor count | `resolve_ggufs` (`llama_lens.py`) |
+| total | the GGUF file's bytes; this is not added into the main model's tensor categories | `gather_facts` (`llama_lens.py`) |
+| placement | when two real model loads exist, the chosen pass's `<buf> model buffer size` records place that row's VRAM, RAM and DISK cells by the buffer label | `RE_BUFFER`, `gather_facts`, `_draft_block` (`llama_lens.py`) |
+| no record | a single-pass run cannot attribute its buffer totals to the second GGUF, so its placement cells stay dashes | `gather_facts` (`llama_lens.py`) |
+| its Source cell | `GGUF + log` when a placement record is present, otherwise `GGUF`; record-stated cells have no `<=` mark or footnote item | `_draft_block` (`llama_lens.py`) |
+| header reconciliation | the header's `Buffers:` line still describes the first model's placement pass; the second model's own buffers are not folded into that line | `_log_lines`, `gather_facts` (`llama_lens.py`) |
+
+---
+
 ## The LoRA adapter row
 
 | Fact | Value | Source (symbol) |
@@ -173,7 +186,7 @@ Buffers:  <backend> <size> GiB in <count>, … (log)
 | why an output/input name is placed | the tensor table gives every name a layer class: `output.weight`, `output_norm.weight` and the `output_hc_*` heads are `LLM_TENSOR_LAYER_OUTPUT`, so they load with `dev_output`; `token_embd.weight` and `per_layer_token_embd.weight` are `LLM_TENSOR_LAYER_INPUT`, which llama.cpp pins to the CPU without a record (`dev_input = { cpu_dev, ... }`), so an input name the log never names is placed host-side by the load_mode derivation, never in VRAM | the layer-class table in `src/llama-arch.cpp`; the enum in `src/llama-arch.h`; `dev_input` in `src/llama-model.cpp` |
 | what the runtime rows account for | one `Compute Buffer` row per context's `sched_reserve` pair, plus `Nextn Buffer` from its own record — every buffer the log states reaches a placement column; the fit block feeds a compute row only when the pass states no reserve at all | `RE_COMPUTE`, `RE_NEXTN`, `compute_specs` (`llama_lens.py`) |
 | why a draft's zero cannot delete a state | `llama_memory_recurrent: size` prints once per context; a draft's `0.00` says only that the draft holds none. Records are tagged by context (split at `creating MTP draft context`) and summed, so the target's state stays on the table | `RE_RECURRED` (`llama_lens.py`); `llama_memory_hybrid`'s `mem_attn` / `mem_recr` |
-| how to reconcile a frame | each row's VRAM/RAM/DISK cells account for the `Buffers:` line's figure for that backend, up to the bytes no record attributes; the derived `<=` scratch rows size for the worst case, so a marked column can sit above the record's figure and the mark carries up to the parent and `TOTAL`. The specific figures depend on the log and drift with it | that frame's `Buffers:` line vs its rows |
+| how to reconcile a frame | the main model's rows account for the `Buffers:` line's figure for that backend, up to the bytes no record attributes; a second model's row instead reconciles against its own chosen-pass buffer records, which the header line does not include. The derived `<=` scratch rows size for the worst case, so a marked column can sit above the record's figure and the mark carries up to the parent and `TOTAL`. The specific figures depend on the log and drift with it | that frame's `Buffers:` line vs its rows |
 | what `<=` means here | the most a line item can cost, not what the run holds: one SSM pool sized for the largest layer, cuBLAS at `GGML_CUDA_MAX_STREAMS` × 32 MiB. The mark spreads up a column only — VRAM marked (the scratch rows are device allocations), RAM and DISK not | `fmt_row(..., max_cols=...)`, `_mark_cols()` (`llama_lens.py`); the footnote's `<=` line |
 | dash vs zero | a column that sums to nothing prints `-`, never `0.00`: nothing attributed is not nothing allocated | `gib_named()` (`llama_lens.py`) |
 | why the offloaded K/V cells are not in the `Buffers:` line | the file-backed K/V is the cache's own record, not a loader buffer record: it prints in the `KV CACHE` row's DISK cell and `TOTAL`'s, and the `Buffers:` line never carries it | `RE_KVMMAP` vs `RE_BUFFER` (`llama_lens.py`) |

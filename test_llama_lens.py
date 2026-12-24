@@ -257,6 +257,7 @@ def base_facts() -> gr.Facts:
         "proj_compute_mib": None, "proj_place": None,
         "proj_tensors": {},
         "draft_bytes": 0, "draft_tensors": {},
+        "draft_buf": [],
         "draft_ctx": False,
         "lora_bytes": None, "lora_tensors": {},
         "lora_buf": [], "lora_count": None,
@@ -1082,7 +1083,7 @@ def test_the_models_tensors_are_placed_by_the_pass_that_loaded_them():
         MODEL_LOADED,
     ], levels=["info", "info", "info", "debug", "info", "info", "info", "info", "info",
                "info", "info", "debug", "info", "info", "info"])
-    out = run_budget(log, [], ["--header", "on"])
+    out = run_budget(log, [], ["--header", "on", "--source", "on"])
     rows = table_cells(out)
     exp = rows["Experts"]
     assert num(exp, "RAM GiB") == 0.50, ("the model's override places it", out)
@@ -1094,6 +1095,12 @@ def test_the_models_tensors_are_placed_by_the_pass_that_loaded_them():
     assert any("CUDA_Host 0.50 GiB" in l for l in lines), out   # the model pass's buffers
     assert not any("CUDA0 1.00 GiB" in l for l in lines), \
         "the header read the second model's buffers:\n%s" % out
+    second = rows["2ND MODEL"]
+    assert num(second, "VRAM GiB") == 1.00, (
+        "the second model's own CUDA0 buffer places its row", out)
+    assert num(second, "RAM GiB") is None, (
+        "the second model has no host buffer record", out)
+    assert second["Source"] == "GGUF + log", second
 
 
 def test_the_host_tier_prints_in_the_cache_rows_ram_cell():
@@ -2922,6 +2929,7 @@ def test_build_table_from_facts():
         "proj_compute_mib": None, "proj_place": "device",
         "proj_tensors": {},
         "draft_bytes": 0, "draft_tensors": {},
+        "draft_buf": [],
         "draft_ctx": False,
         "lora_bytes": None, "lora_tensors": {},
         "lora_buf": [], "lora_count": None,

@@ -31,6 +31,11 @@ of one config, and printing it inside `Experts` read that as the experts' own
 cost changing. Both records repeat per context, so the row takes the last figure
 each device printed and places it by that record's device.
 
+The DRAFT / 2ND MODEL row keeps a separate GGUF's file total. When two real
+model loads exist, the chosen pass's own `<buf> model buffer size` records place
+that row's VRAM, RAM and DISK cells; a single-pass run leaves them unattributed
+rather than guessing which buffers belong to the second GGUF.
+
 Usage:
     python3 llama_lens.py [--color on|off] [--header on|off] [--footer on|off]
                              [--source on|off]
@@ -1936,6 +1941,7 @@ class Facts(TypedDict):
     proj_tensors: dict
     draft_bytes: int | None        # the second model's file bytes, None when there is none
     draft_tensors: dict
+    draft_buf: list               # the second model's own per-device model buffers
     draft_ctx: bool               # the log builds a draft context from that file
     lora_bytes: int | None       # the LoRA adapter's file bytes, None when there is none
     lora_tensors: dict
@@ -2289,6 +2295,8 @@ def gather_facts(L, resolved: Resolved, headers: Headers) -> Facts:
     Two passes feed it: the placement pass states the model's tensors, their
     placements, the MoE cache and the buffer totals, and the chosen pass states
     the contexts' rows - folded across both loads when a second one merged.
+    When that chosen pass is the distinct second model's load, its model-buffer
+    totals also place the DRAFT / 2ND MODEL row.
     """
     whole = L["log_facts"]
     gguf_tensors, gguf_fields = headers.model, headers.fields
@@ -2307,6 +2315,11 @@ def gather_facts(L, resolved: Resolved, headers: Headers) -> Facts:
 
     draft_files = resolved.draft
     draft_bytes = sum(os.path.getsize(p) for p, _r in draft_files) if draft_files else None
+    # When two real loads exist, the chosen pass is the second model's own
+    # load; the placement pass is the first model's. A single-pass run cannot
+    # attribute its buffer totals to the second GGUF, so it keeps no draft_buf.
+    draft_buf = (list(chosen.get("buffers", {}).items())
+                 if draft_files and L["placement_pass"] != L["chosen_pass"] else [])
     nextn_mib, nextn_place = _nextn_facts(chosen)
 
     return {
@@ -2327,6 +2340,7 @@ def gather_facts(L, resolved: Resolved, headers: Headers) -> Facts:
         "proj_compute_mib": proj["proj_compute_mib"], "proj_place": proj["proj_place"],
         "proj_tensors": proj["proj_tensors"],
         "draft_bytes": draft_bytes, "draft_tensors": proj["draft_tensors"],
+        "draft_buf": draft_buf,
         "draft_ctx": bool(whole.get("draft_ctx")),
         "lora_bytes": proj["lora_bytes"], "lora_tensors": proj["lora_tensors"],
         "lora_buf": proj["lora_buf"], "lora_count": proj["lora_count"],
@@ -2916,8 +2930,17 @@ def _draft_block(facts):
     # otherwise it is a second model GGUF, and calling it a draft would be
     # this script's guess, not the log's fact.
     second = "DRAFT" if facts["draft_ctx"] else "2ND MODEL"
+    draft_buf = facts["draft_buf"]
+    dev = _place_sum(draft_buf, "device")
+    host = _place_sum(draft_buf, "host")
+    disk = _place_sum(draft_buf, "disk")
+    # Each `<buf> model buffer size` record states both the bytes and their
+    # placement. Keep the GGUF file total, but do not invent cells for buffers
+    # the second model's own pass did not state.
+    src = "GGUF + log" if dev or host or disk else "GGUF"
     row = _fmt_row(second, len(draft_tensors) or None, _gib(draft_bytes),
-                   None, None, None, "GGUF")
+                   _mib(dev) if dev else None, _mib(host) if host else None,
+                   _mib(disk) if disk else None, src)
     return _gib(draft_bytes), [row]
 
 
