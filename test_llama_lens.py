@@ -251,7 +251,7 @@ def base_facts() -> gr.Facts:
         "compute_rows": [],
         "fit_compute_dev": None, "fit_compute_host": None, "fit_unread_rows": 0,
         "nextn_mib": None, "nextn_place": None,
-        "moe": None,
+        "moe": [], "moe_host": [],
         "proj_nt": None,
         "proj_total_mib": None, "proj_model_mib": None,
         "proj_compute_mib": None, "proj_place": None,
@@ -1051,9 +1051,8 @@ def test_the_models_tensors_are_placed_by_the_pass_that_loaded_them():
     them for the model's bytes places every figure the second pass states. A
     real log did exactly that: its Experts row read 44.62 GiB in VRAM while the
     pass that loaded the model stated those bytes on CUDA_Host. The model's
-    placements, its MoE cache line - folded into the Experts row - and the
-    header's `Buffers:` line all come from the pass that loaded the model; the
-    contexts' rows still read the merged pair.
+    placements, its MoE cache line and the header's `Buffers:` line all come from
+    the pass that loaded the model; the contexts' rows still read the merged pair.
     """
     a = make_gguf(tmp("place_a.gguf"),
                   [("blk.0.ffn_down_exps.weight", (512, 1048576), I8, 0)])  # 0.50 GiB
@@ -1086,25 +1085,26 @@ def test_the_models_tensors_are_placed_by_the_pass_that_loaded_them():
     out = run_budget(log, [], ["--header", "on"])
     rows = table_cells(out)
     exp = rows["Experts"]
-    assert num(exp, "RAM GiB") == 0.75, (
-        "the model's override and its cache line both place it", out)
+    assert num(exp, "RAM GiB") == 0.50, ("the model's override places it", out)
     assert num(exp, "VRAM GiB") is None, ("the second pass's records do not", out)
-    assert "MoE CACHE" not in rows, ("the cache folds into the row", out)
+    assert num(rows["MoE CACHE"], "RAM GiB") == 0.25, (
+        "the model's own CUDA_Host cache line, not the second pass's CUDA0 one", out)
+    assert num(rows["MoE CACHE"], "VRAM GiB") is None, out
     lines = out.splitlines()
     assert any("CUDA_Host 0.50 GiB" in l for l in lines), out   # the model pass's buffers
     assert not any("CUDA0 1.00 GiB" in l for l in lines), \
         "the header read the second model's buffers:\n%s" % out
 
 
-def test_the_host_tier_splits_the_experts_between_ram_and_disk():
-    """The tier record says how much of the host experts stay in RAM.
+def test_the_host_tier_prints_in_the_cache_rows_ram_cell():
+    """The host tier is `--moe-cache-host-mib`'s own allocation, in RAM.
 
-    The experts of a lazy-read run sit in DISK today, and the record names the
-    part a load keeps resident: those bytes move to RAM and the rest stay in the
-    files. The figure is the record's own - `--moe-cache-host-mib` given by hand
-    prints exactly this line, and so does a `--moe-cache-fit` that picked one -
-    so no cell is derived and the row raises no footnote item. The cache folds
-    into the same row beside it.
+    llama.cpp calls it "an LRU in pinned RAM between the cache and the model
+    files", so its bytes sit BESIDE the experts' - the way the device cache
+    already did - and the `Experts` row keeps the placement its records state.
+    The figure is the record's own: `--moe-cache-host-mib` given by hand prints
+    this line, and so does a `--moe-cache-fit` that picked one, so no cell is
+    derived and the row raises no footnote item.
     """
     shard = make_gguf(tmp("tier.gguf"),
                       [("blk.0.ffn_down_exps.weight", (1024, 1048576), I8, 0)])
@@ -1118,21 +1118,21 @@ def test_the_host_tier_splits_the_experts_between_ram_and_disk():
         MODEL_LOADED,
     ])
     all_rows, _roots = rows_for(log, [shard])
+    moe = row_named(all_rows, "MoE CACHE")
+    assert _num(moe.vram) == 0.25, ("the cache on its own device", moe)
+    assert _num(moe.ram) == 0.50, ("the tier's own figure", moe)
+    assert _num(moe.total) == 0.75, moe
     exp = row_named(all_rows, "Experts")
-    assert _num(exp.ram) == 0.50, ("the tier's own figure", exp)
-    assert _num(exp.disk) == 0.50, ("the rest stays in the files", exp)
-    assert _num(exp.vram) == 0.25, ("the cache folds into this row", exp)
-    assert _num(exp.total) == 1.25, exp
-    assert not any(r.name.strip() == "MoE CACHE" for r in all_rows), \
-        ("the cache folded into the row", all_rows)
+    assert _num(exp.disk) == 1.00, ("the tier moves no expert byte", exp)
+    assert _num(exp.ram) is None, ("the tier is a buffer, not a placement", exp)
 
 
-def test_the_host_tier_moves_overridden_experts_to_disk():
+def test_a_tier_beside_pinned_experts_adds_to_their_ram():
     """The same record, on a run whose experts are overridden to CUDA_Host.
 
-    Those bytes print in RAM today, and the tier says only part of them is
-    resident: the remainder moves to DISK. Both directions are one rule over the
-    category's non-device bytes, so neither record's shape decides it.
+    Those bytes print in RAM, and the tier's RAM is a second allocation next to
+    them: carving the tier out of the experts would read a buffer as a placement
+    and leave the row's Total below what the run allocated.
     """
     shard = make_gguf(tmp("ovr.gguf"),
                       [("blk.0.ffn_down_exps.weight", (1024, 1048576), I8, 0)])
@@ -1146,12 +1146,15 @@ def test_the_host_tier_moves_overridden_experts_to_disk():
     ])
     all_rows, _roots = rows_for(log, [shard])
     exp = row_named(all_rows, "Experts")
-    assert _num(exp.ram) == 0.50, exp
-    assert _num(exp.disk) == 0.50, exp
+    assert _num(exp.ram) == 1.00, ("the experts stay whole", exp)
+    assert _num(exp.disk) is None, exp
+    moe = row_named(all_rows, "MoE CACHE")
+    assert _num(moe.ram) == 0.50, ("the tier's own 0.50 GiB", moe)
+    assert _num(moe.vram) is None, moe
 
 
-def test_a_tier_no_bigger_than_the_experts_splits_nothing():
-    """A tier that covers the whole pool leaves every byte where it was."""
+def test_a_tier_bigger_than_the_experts_prints_its_own_figure():
+    """The row states the tier; the fit is what clamps it, not the table."""
     shard = make_gguf(tmp("full.gguf"),
                       [("blk.0.ffn_down_exps.weight", (1024, 1048576), I8, 0)])
     log = make_log_lines(tmp("full.log"), [
@@ -1161,13 +1164,12 @@ def test_a_tier_no_bigger_than_the_experts_splits_nothing():
         MODEL_LOADED,
     ])
     all_rows, _roots = rows_for(log, [shard])
-    exp = row_named(all_rows, "Experts")
-    assert _num(exp.ram) == 1.00, ("clamped to the pool", exp)
-    assert _num(exp.disk) is None, exp
+    moe = row_named(all_rows, "MoE CACHE")
+    assert _num(moe.ram) == 4.00, ("the record's figure, over the 1.00 GiB experts", moe)
 
 
-def test_no_tier_record_leaves_the_experts_whole():
-    """A run with no tier states no split, so nothing moves."""
+def test_no_tier_record_prints_no_ram_cell():
+    """A run with no tier states no host allocation, so its cell stays a dash."""
     shard = make_gguf(tmp("notier.gguf"),
                       [("blk.0.ffn_down_exps.weight", (1024, 1048576), I8, 0)])
     log = make_log_lines(tmp("notier.log"), [
@@ -1181,40 +1183,66 @@ def test_no_tier_record_leaves_the_experts_whole():
     exp = row_named(all_rows, "Experts")
     assert _num(exp.ram) is None, exp
     assert _num(exp.disk) == 1.00, exp
-    assert _num(exp.vram) == 0.25, ("the cache still folds in", exp)
+    moe = row_named(all_rows, "MoE CACHE")
+    assert _num(moe.vram) == 0.25, moe
+    assert _num(moe.ram) is None, moe
 
 
-def test_a_tier_record_repeated_per_context_counts_once():
-    """The tier is printed once per context, so its list is not a sum.
+def test_a_moe_record_repeated_per_context_counts_once():
+    """Both MoE records repeat per context, so their lists are not sums.
 
     A speculative run builds a cache per context and states the same device's
-    figure twice. Adding the list would print the tier doubled and move bytes
-    into RAM that the run never pins, so the row reads the last figure each
-    device printed.
+    figure twice. Adding the list would print both allocations doubled - RAM the
+    run never pins - so the row reads the last figure each device printed.
     """
     shard = make_gguf(tmp("twice.gguf"),
                       [("blk.0.ffn_down_exps.weight", (1024, 1048576), I8, 0)])
+    cache = ('impl:      CUDA0 MoE cache size =  256.00 MiB for 1024.00 MiB of host'
+             ' experts, 0% of the misses on the CPU')
     tier = 'impl:  CUDA_Host MoE host cache size =  512.00 MiB'
     log = make_log_lines(tmp("twice.log"), [
         LOAD_PASS_MMAP,
         'add: tensor blk.0.ffn_down_exps.weight (size = 1024.00 MiB) lazy read enabled',
-        tier,
+        cache, tier,
         'common_speculative_init_result: creating MTP draft context against the target model',
-        tier,
+        cache, tier,
         MODEL_LOADED,
     ])
     all_rows, _roots = rows_for(log, [shard])
-    exp = row_named(all_rows, "Experts")
-    assert _num(exp.ram) == 0.50, ("the tier once, not twice", exp)
-    assert _num(exp.disk) == 0.50, exp
+    moe = row_named(all_rows, "MoE CACHE")
+    assert _num(moe.vram) == 0.25, ("the cache once, not twice", moe)
+    assert _num(moe.ram) == 0.50, ("the tier once, not twice", moe)
 
 
-def test_a_host_cache_beside_a_tier_stays_in_ram():
-    """The pool is what the tensors cost, not what the cache added to it.
+def test_a_cache_record_per_device_places_each_cache():
+    """A tensor-split run states one cache per device, and all of them are live.
 
-    A cache on CUDA_Host is a resident allocation. Folding it in first would
-    put its bytes in the pool, and a smaller tier would then relocate the
-    cache's own bytes into DISK - a resident allocation printed as file pages.
+    Last-wins over the whole list would keep one device's cache and drop the
+    others', so the row keeps each device's last figure and sums the devices.
+    """
+    shard = make_gguf(tmp("split.gguf"),
+                      [("blk.0.ffn_down_exps.weight", (1024, 1048576), I8, 0)])
+    log = make_log_lines(tmp("split.log"), [
+        LOAD_PASS_MMAP,
+        'add: tensor blk.0.ffn_down_exps.weight (size = 1024.00 MiB) lazy read enabled',
+        'impl:      CUDA0 MoE cache size =  256.00 MiB for 1024.00 MiB of host experts,'
+        ' 0% of the misses on the CPU',
+        'impl:      CUDA1 MoE cache size =  128.00 MiB for 512.00 MiB of host experts,'
+        ' 0% of the misses on the CPU',
+        MODEL_LOADED,
+    ])
+    all_rows, _roots = rows_for(log, [shard])
+    moe = row_named(all_rows, "MoE CACHE")
+    assert _num(moe.vram) == 0.38, ("both devices' caches", moe)
+    assert _num(moe.total) == 0.38, moe
+
+
+def test_a_host_cache_and_a_tier_share_the_ram_cell():
+    """A cache the records place on CUDA_Host sits in the row's RAM cell.
+
+    A `CUDA_Host MoE cache size` line is a cache allocated on the host buffer,
+    next to the tier's own figure: both are host RAM, and the row's Total is the
+    two records' sum.
     """
     shard = make_gguf(tmp("hostc.gguf"),
                       [("blk.0.ffn_down_exps.weight", (1024, 1048576), I8, 0)])
@@ -1227,14 +1255,30 @@ def test_a_host_cache_beside_a_tier_stays_in_ram():
         MODEL_LOADED,
     ])
     all_rows, _roots = rows_for(log, [shard])
-    exp = row_named(all_rows, "Experts")
-    assert _num(exp.ram) == 0.75, ("the tier's 0.50 plus the cache's 0.25", exp)
-    assert _num(exp.disk) == 0.50, exp
-    assert _num(exp.total) == 1.25, exp
+    moe = row_named(all_rows, "MoE CACHE")
+    assert _num(moe.ram) == 0.75, ("the tier's 0.50 plus the cache's 0.25", moe)
+    assert _num(moe.total) == 0.75, moe
+    assert _num(row_named(all_rows, "Experts").disk) == 1.00
 
 
-def test_a_cache_with_no_experts_category_keeps_its_own_row():
-    """The fold needs a category to fold into; the cache never vanishes."""
+def test_a_tier_with_no_device_cache_still_prints_the_row():
+    """A host tier with no device cache is a RAM allocation the table must show."""
+    shard = make_gguf(tmp("tieronly.gguf"),
+                      [("blk.0.ffn_down_exps.weight", (1024, 1048576), I8, 0)])
+    log = make_log_lines(tmp("tieronly.log"), [
+        LOAD_PASS_MMAP,
+        'add: tensor blk.0.ffn_down_exps.weight (size = 1024.00 MiB) lazy read enabled',
+        'impl:  CUDA_Host MoE host cache size =  512.00 MiB',
+        MODEL_LOADED,
+    ])
+    all_rows, _roots = rows_for(log, [shard])
+    moe = row_named(all_rows, "MoE CACHE")
+    assert _num(moe.ram) == 0.50, moe
+    assert _num(moe.vram) is None, moe
+
+
+def test_a_cache_with_no_experts_category_prints_its_own_row():
+    """The row is the records' own; no `Experts` category is needed to print it."""
     shard = make_gguf(tmp("nocat.gguf"),
                       [("blk.0.attn_k.weight", (512, 256), I8, 0)])
     log = make_log_lines(tmp("nocat.log"), [
@@ -2872,7 +2916,7 @@ def test_build_table_from_facts():
         "recur_mib": 50.0, "recur_place": "device", "rs_rows": [],
         "fit_compute_dev": 100.0, "fit_compute_host": 50.0, "fit_unread_rows": 0,
         "compute_rows": [], "nextn_mib": None, "nextn_place": None,
-        "moe": None,
+        "moe": [], "moe_host": [],
         "proj_nt": None,
         "proj_total_mib": None, "proj_model_mib": None,
         "proj_compute_mib": None, "proj_place": "device",
@@ -3208,7 +3252,7 @@ def test_every_rows_total_equals_vram_plus_ram_plus_disk():
     facts["recur_place"] = "host"
     facts["fit_compute_dev"] = 700.0
     facts["fit_compute_host"] = 200.0
-    facts["moe"] = None
+    facts["moe"] = []
     facts["cc"] = None
     # A LoRA adapter: its Total is the file bytes, and its VRAM cell is the
     # buffer record's MiB — the equality holds only when the record lands.

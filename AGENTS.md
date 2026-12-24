@@ -76,10 +76,7 @@ sized for the worst case.
 - Root rows are whole line items counted once, and `TOTAL` sums the root rows.
   A parent sums its children **in bytes, never by adding rounded GiB cells**, so
   rounding happens once — a parent can print a cent above or below its printed
-  children. The one exception is the MoE cache: its bytes are the experts' own,
-  so they fold into the `Experts` row and `MoE CACHE` stops being a root row —
-  a run with no `Experts` category keeps it (see *Per-context and per-file
-  records* below).
+  children.
 - A placement cell no record supports stays `-`, unless the `load_mode`
   derivation places it — that cell is labelled `(N derived)` in the row's Source
   cell. The row's Source cell says how many of its tensors *were* placed. A
@@ -104,33 +101,33 @@ sized for the worst case.
 
 **The MoE cache and the host tier.**
 
-- The cache folds into the `Experts` row: `impl: <buf> MoE cache size` adds its
-  bytes where its device sits, and `MoE CACHE` prints as a root row only when the
-  run has no `Experts` category to fold into (`test_a_cache_with_no_experts_
-  category_keeps_its_own_row`). `TOTAL` is unchanged either way — the bytes were
-  already counted once.
-- `impl: <buf> MoE host cache size` is the host RAM tier, stated whether
-  `--moe-cache-host-mib` was given by hand or picked by `--moe-cache-fit`, so it
-  is the record that reads the tier — the fit block's own line is never read, and
-  reading its `0` for a run whose experts are pinned would move every pinned byte
-  to DISK. It says how much of the tensors' **non-device** bytes stay in RAM; the
-  rest is read from the model files. One rule covers both shapes: a lazy-read run
-  moves bytes DISK → RAM, an overridden-to-CUDA_Host run moves them RAM → DISK,
-  and a tier no bigger than the pool clamps
-  (`test_the_host_tier_splits_the_experts_between_ram_and_disk`,
-  `test_the_host_tier_moves_overridden_experts_to_disk`,
-  `test_a_tier_no_bigger_than_the_experts_splits_nothing`,
-  `test_no_tier_record_leaves_the_experts_whole`).
-- The tier is a per-context record, so its figure is **the last one each device
-  printed, summed over devices** — a speculative run states it once per context
-  (`test_a_tier_record_repeated_per_context_counts_once`). The split is read
-  **before** the cache is folded in: the pool is what the tensors cost, so a
-  CUDA_Host cache's resident bytes are never relocated into DISK by a smaller
-  tier (`test_a_host_cache_beside_a_tier_stays_in_ram`).
-- Both figures are record-stated: no `<=`, no derived label, no footnote item.
-  The folded cache is a separate allocation, so the `Experts` row's placement sum
-  runs **above** the header's `Buffers:` line by exactly the cache — that is the
-  reconciliation the doc's cross-check table works out.
+- `MoE CACHE` is one root row of two allocations, each read from the record that
+  states it: `impl: <buf> MoE cache size` (`--moe-cache-mib`) prints in the column
+  its device names, and `impl: <buf> MoE host cache size` (`--moe-cache-host-mib`)
+  — llama.cpp's "LRU in pinned RAM between the cache and the model files" — prints
+  in RAM. The row sits **beside** the `Experts` row, whose cells stay the placement
+  the tensors' own records state: both caches are buffers of the run's own, so
+  their bytes join `TOTAL`. Folding them into `Experts` made a cache resize read as
+  the experts' cost changing between runs of one config, and read a buffer as a
+  placement (`test_the_host_tier_prints_in_the_cache_rows_ram_cell`,
+  `test_a_tier_beside_pinned_experts_adds_to_their_ram`,
+  `test_a_cache_with_no_experts_category_prints_its_own_row`).
+- The tier record is stated whether `--moe-cache-host-mib` was given by hand or
+  picked by `--moe-cache-fit`, so it is the record that reads the tier — the fit
+  block's own line is never read, and its `0` for a run whose experts are pinned
+  says only that pinned experts need no tier
+  (`test_a_tier_with_no_device_cache_still_prints_the_row`,
+  `test_no_tier_record_prints_no_ram_cell`).
+- Both records repeat per context, and a tensor-split run states one figure per
+  device, so the row reads **the last figure each device printed, summed over
+  devices**, and places each by its own record's device: adding the lists prints a
+  speculative run's caches doubled, and last-wins over a whole list drops a
+  device's cache (`test_a_moe_record_repeated_per_context_counts_once`,
+  `test_a_cache_record_per_device_places_each_cache`).
+- Both figures are record-stated: no `<=`, no derived label, no footnote item. The
+  row is the two records' sum, so the `Experts` row's placement sum keeps
+  reconciling against the header's `Buffers:` line, and the doc's cross-check
+  table takes the caches as this row's own line item.
 
 **Row titles and columns.**
 

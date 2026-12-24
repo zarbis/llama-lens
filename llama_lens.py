@@ -20,15 +20,16 @@ figure and takes the placement of that cache's own labels. The `operator():
 creating indexer KV cache` record names the cache that follows it as the K-only
 indexer, so its row says so.
 
-The MoE cache folds into the TENSORS `Experts` row: its bytes are the experts'
-own, held on the device, so a root row beside them would print the same
-experts twice - a run with no `Experts` category keeps the standalone row. The
-host RAM tier (`impl: <buf> MoE host cache size`, stated whether
-`--moe-cache-host-mib` was given by hand or picked by `--moe-cache-fit`) says
-how much of the tensors' non-device bytes stay in RAM; the rest is read from the
-model files, so a lazy-read run moves bytes from DISK to RAM and an overridden
-one moves them the other way. The tier record is per context, so the last figure
-each device printed is what the row reads.
+The MoE CACHE row is the run's two MoE allocations, each read from the record
+that states it: the device cache (`impl: <buf> MoE cache size`, what
+`--moe-cache-mib` gave or `--moe-cache-fit` picked) and the host tier
+(`impl: <buf> MoE host cache size`, what `--moe-cache-host-mib` gave or the fit
+picked) - llama.cpp's "LRU in pinned RAM between the cache and the model files".
+Both are buffers of their own, so the row sits beside the TENSORS `Experts` row,
+whose cells stay the tensors' own placement; the cache's size moves between runs
+of one config, and printing it inside `Experts` read that as the experts' own
+cost changing. Both records repeat per context, so the row takes the last figure
+each device printed and places it by that record's device.
 
 Usage:
     python3 llama_lens.py [--color on|off] [--header on|off] [--footer on|off]
@@ -686,18 +687,20 @@ RE_COMPUTE = re.compile(r"^sched_reserve:\s+(\S+) compute buffer size =\s+" + MI
 # TARGET context, and the draft reads them, so they sit in no fit block column
 # and no other row counts them.
 RE_NEXTN = re.compile(r"^h_nextn_dev_alloc:\s+(\S+) h_nextn buffer size =\s+" + MI_B)
-RE_MOE = re.compile(
+RE_MOE = re.compile(  # one per device that builds a cache, and one per context
     SRC_IMPL + r"\s+(\S+) MoE cache size =\s+" + MI_B + r" for " + MI_B +
     r" of host experts, (\d+)% of the misses on the CPU")
 RE_MOE_GROUP = re.compile(
     SRC_IMPL + r"\s*(\d+) layers, (\w+):\s+(\d+) slots \((" + NUM + r")%, (" + NUM +
     r") tokens worth\)")
-# The host RAM tier between the MoE cache and the model files
-# (--moe-cache-host-mib): the MiB of the host experts a load keeps resident in
-# host memory. A record either flag states - the fit picks it when one is not
-# given, and `common_moe_cache_fit` prints what it picked - so this record is
-# the one that reads the tier, whether it was picked or given by hand. The tail
-# states how much of it is pageable, which the row does not read.
+# The MoE host tier (--moe-cache-host-mib): llama.cpp's "an LRU in pinned RAM
+# between the cache and the model files, for host experts that the RAM cannot
+# hold" (common/common.cpp, src/llama-moe-cache.cpp) - so its bytes sit BESIDE
+# the experts' own, as an allocation of its own, the way the device cache does.
+# The `impl:` record is the one that reads it: a hand-given value states this
+# line, and `--moe-cache-fit` prints the line it picked, whereas the fit block's
+# own `--moe-cache-host-mib : 0` says only that pinned host experts need no
+# tier. The tail states how much of it is pageable, which the row does not read.
 RE_MOE_HOST = re.compile(SRC_IMPL + r"\s+(\S+) MoE host cache size =\s+" + MI_B)
 RE_OFFLOAD = re.compile(SRC_LOAD_TENSORS + r" offloaded (\d+)/(\d+) layers to GPU")
 RE_MTMD_TOTAL = re.compile(
@@ -1009,7 +1012,7 @@ def _new_bucket():
         "override": [], "fallback": [], "lazy": {},
         "buffers": {}, "buffer_counts": {}, "layers": {},
         "kv_seq": [], "recurrent": [], "rs_buffer": [],
-        "rotation": [], "compute": [], "nextn": [], "ctx": 0, "moe": None,
+        "rotation": [], "compute": [], "nextn": [], "ctx": 0, "moe": [],
         "moe_groups": [], "moe_host": [],
         "offload": None, "mtmd_hparams": None, "mtmd_compute": None,
         "mtmd_tensors": None, "mtmd_add": None, "mtmd_nt": None,
@@ -1175,16 +1178,21 @@ def _h_compute(m, b, w):
 
 
 def _h_nextn(m, b, w): b["nextn"].append((m.group(1), float(m.group(2))))
-def _h_moe(m, b, w): b["moe"] = {"device": m.group(1), "cache_mib": float(m.group(2)),
-                                "host_mib": float(m.group(3)), "share_pct": float(m.group(4))}
+
+
+def _h_moe(m, b, w):
+    # kept per device: the line repeats once per context that builds a cache,
+    # and a tensor-split run states one figure per device (see `_per_device`)
+    b["moe"].append((m.group(1), float(m.group(2))))
+
+
 def _h_moe_group(m, b, w): b["moe_groups"].append({"layers": int(m.group(1)), "quant": m.group(2),
                                                    "slots": int(m.group(3)), "pct": float(m.group(4)),
                                                    "tokens": float(m.group(5))})
 
 
 def _h_moe_host(m, b, w):
-    # kept per device: the line repeats once per context that builds a cache,
-    # and a tensor-split run states one figure per device (see `_host_tier`)
+    # per device, and per context like the cache's own line (see `_per_device`)
     b["moe_host"].append((m.group(1), float(m.group(2))))
 
 
@@ -1918,7 +1926,8 @@ class Facts(TypedDict):
     fit_unread_rows: int       # rows of that record the needles did not read
     nextn_mib: float | None      # the h_nextn buffer's size, from its own record
     nextn_place: str | None
-    moe: dict | None               # host experts and the cache: two facts, one row
+    moe: list                      # the pass's (device, MiB) MoE cache pairs: per device, repeated per context
+    moe_host: list                 # the pass's (device, MiB) MoE host-tier pairs, same shape
     proj_nt: int | None            # the log's n_tensors record for the projector's tensors
     proj_total_mib: float | None
     proj_model_mib: float | None
@@ -2050,56 +2059,19 @@ def _tensor_categories(gguf_tensors, placed, gguf_fields):
     return categories
 
 
-def _fold_moe(categories: dict, moe: dict | None, placed: dict) -> None:
-    """Fold the MoE cache and the host tier into the `Experts` row.
+def _per_device(pairs) -> list:
+    """The (device, MiB) pairs a run printed, keeping each device's LAST figure.
 
-    Both are the experts' own bytes held somewhere else: the cache is a copy of
-    them on the device, and the tier is the part a load keeps resident in host
-    memory (the rest is read from the model files on demand). So the tier says
-    how much of the tensors' non-device bytes are RAM rather than DISK - which
-    is why a run whose experts are lazy-read moves bytes from DISK to RAM, and a
-    run whose experts are overridden to CUDA_Host moves them the other way - and
-    then the cache adds its bytes where its device sits.
-
-    The tier is read BEFORE the cache is folded in: the pool is what the tensors
-    cost, and a pool that held a CUDA_Host cache's bytes would move that
-    resident allocation into DISK whenever the tier is the smaller figure.
-
-    A run with no `Experts` category keeps its own `MoE CACHE` row: the cache
-    never vanishes for want of a category to fold into.
-    """
-    cat = categories.get("Experts")
-    if not cat:
-        return
-    pool = cat["host_bytes"] + cat["disk_bytes"]
-    tier = _host_tier(placed)
-    if tier and pool:
-        keep = min(int(tier * MIB), pool)
-        cat["host_bytes"], cat["disk_bytes"] = keep, pool - keep
-    if moe and moe.get("cache_mib"):
-        _add_bytes(cat, moe["cache_mib"], place_of(moe["device"]))
-
-
-def _host_tier(placed: dict) -> float:
-    """The run's host tier: the last figure each device printed, summed.
-
-    The record is printed once per context that builds a cache, so a speculative
-    run states one device's figure twice - the same reading of a per-context
-    record that `_recur_total` makes, and adding the list would print the tier
+    Both MoE cache records repeat once per context that builds a cache, and a
+    tensor-split run states one figure per device, so a speculative run prints
+    one device's figure twice: the reading `_recur_total` makes of the
+    recurrent-state record, and adding the list would print the allocation
     doubled.
     """
     by_dev: dict = {}
-    for label, mib in placed.get("moe_host") or []:
+    for label, mib in pairs or []:
         by_dev[label] = mib
-    return sum(by_dev.values())
-
-
-def _add_bytes(d: dict, mib: float, where: str | None) -> None:
-    """Add a figure to one category's Total and to the column its place names."""
-    nbytes = int(mib * MIB)
-    d["total_bytes"] += nbytes
-    if where in ("device", "host", "disk"):
-        d[where + "_bytes"] += nbytes
+    return list(by_dev.items())
 
 
 def _recur_total(chosen: dict):
@@ -2327,7 +2299,6 @@ def gather_facts(L, resolved: Resolved, headers: Headers) -> Facts:
 
     # ---- tensor placement, from the pass that loaded the model ---------------
     categories = _tensor_categories(gguf_tensors, placed, gguf_fields)
-    _fold_moe(categories, placed.get("moe"), placed)
     tensors = _tensor_sums(categories)
 
     ctx = _context_rows(chosen, whole)
@@ -2350,7 +2321,7 @@ def gather_facts(L, resolved: Resolved, headers: Headers) -> Facts:
         "fit_compute_dev": ctx["fit_compute_dev"], "fit_compute_host": ctx["fit_compute_host"],
         "fit_unread_rows": ctx["fit_unread_rows"],
         "nextn_mib": nextn_mib, "nextn_place": nextn_place,
-        "moe": placed.get("moe"),
+        "moe": placed.get("moe") or [], "moe_host": placed.get("moe_host") or [],
         "proj_nt": chosen.get("mtmd_nt"),
         "proj_total_mib": proj["proj_total_mib"], "proj_model_mib": proj["proj_model_mib"],
         "proj_compute_mib": proj["proj_compute_mib"], "proj_place": proj["proj_place"],
@@ -2876,23 +2847,28 @@ def _tensors_block(facts):
 
 
 def _moe_block(facts):
-    moe = facts["moe"]
-    if not (moe and moe["cache_mib"]):
+    """The MoE cache and its host tier: two allocations, printed as one row.
+
+    The cache is the copy of the experts a run keeps on the device for small
+    batches (`--moe-cache-mib`), and the tier is llama.cpp's "LRU in pinned RAM
+    between the cache and the model files" (`--moe-cache-host-mib`). Both are
+    allocations of their own, so they sit in a row BESIDE the `Experts` row,
+    whose cells stay the tensors' own placement: folding them into `Experts` made
+    a cache resize read as the experts' cost changing, and read the tier as a
+    placement when it is a buffer. Each record repeats per context, so the row
+    reads the last figure each device printed and places it by that record's own
+    device. Record-stated, so no `<=` and no footnote item.
+    """
+    caches, tier = _per_device(facts["moe"]), _per_device(facts["moe_host"])
+    vram = _place_sum(caches, "device")
+    ram = _place_sum(caches, "host") + _place_sum(tier, "host")
+    disk = _place_sum(caches, "disk") + _place_sum(tier, "disk")
+    if not (vram or ram or disk):
         return None
-    # The cache folds into the `Experts` row when that category exists: its
-    # bytes are the experts' own, held on the device, so a row beside it would
-    # print the same experts twice.
-    if facts["categories"].get("Experts"):
-        return None
-    where = place_of(moe["device"])
-    # The host-experts figure this ratio is taken against is the `Experts`
-    # row's own RAM cell, printed elsewhere in the table in GiB; restating it
-    # in MiB here is the same number twice, so the ratio stands alone.
-    row = _fmt_row("MoE CACHE", None, _mib(moe["cache_mib"]),
-                   _place(_mib(moe["cache_mib"]), where, "device"),
-                   _place(_mib(moe["cache_mib"]), where, "host"), None,
-                   "log")
-    return _mib(moe["cache_mib"]), [row]
+    return _mib(vram + ram + disk), [
+        _fmt_row("MoE CACHE", None, _mib(vram + ram + disk),
+                 _mib(vram) if vram else None, _mib(ram) if ram else None,
+                 _mib(disk) if disk else None, "log")]
 
 
 def _projector_block(facts):
