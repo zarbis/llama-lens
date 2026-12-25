@@ -21,8 +21,6 @@ import re
 import struct
 import sys
 import tempfile
-import time
-import traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -37,6 +35,7 @@ sys.dont_write_bytecode = True
 import importlib.util  # noqa: E402 (must follow the dont_write_bytecode assignment)
 
 import llama_lens as gr  # noqa: E402 (must follow the dont_write_bytecode assignment)
+from test_runner import Skip, run_suite  # noqa: E402
 
 _ll_spec = importlib.util.spec_from_file_location(
     "ll", os.path.join(HERE, "llama_lens.py"))
@@ -49,10 +48,6 @@ _ll_spec.loader.exec_module(ll)
 WORK = tempfile.TemporaryDirectory(prefix="llama-lens-tests-")
 
 I8 = 24  # one byte per element, so a shape says its byte count exactly
-
-
-class Skip(Exception):
-    """A test whose source is missing; the runner prints its SKIP line."""
 
 
 def rec(msg, level="info", t=1000):
@@ -3649,35 +3644,4 @@ def test_default_frame_omits_header_footer_and_source():
 
 
 if __name__ == "__main__":
-    names = [n for n in list(globals())
-             if n.startswith("test_") and callable(globals()[n])]
-    width = max(len(n) for n in names)
-    failed = []
-    skipped = 0
-    total_time = 0.0
-    for name in names:
-        t0 = time.perf_counter()
-        try:
-            globals()[name]()
-        except Skip as why:
-            elapsed = time.perf_counter() - t0
-            total_time += elapsed
-            skipped += 1
-            print("%-*s: %-4s %5.2fs  (%s)" % (width, name, "SKIP", elapsed, why))
-        except Exception as exc:
-            elapsed = time.perf_counter() - t0
-            total_time += elapsed
-            failed.append(name)
-            traceback.print_exc()
-            print("%-*s: %-4s %5.2fs  (%s: %s)" % (width, name, "FAIL", elapsed, type(exc).__name__, exc))
-        else:
-            elapsed = time.perf_counter() - t0
-            total_time += elapsed
-            print("%-*s: %-4s %5.2fs" % (width, name, "OK", elapsed))
-    if failed:
-        print("FAIL (%d of %d tests): %s  %5.2fs" % (len(failed), len(names),
-                                                      ", ".join(failed), total_time))
-        raise SystemExit(1)
-    print("OK  (%d tests%s)  %5.2fs" % (len(names),
-                                       "" if not skipped else ", %d skipped" % skipped,
-                                       total_time))
+    run_suite(globals())

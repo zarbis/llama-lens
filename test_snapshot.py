@@ -19,8 +19,6 @@ import json
 import os
 import sys
 import tempfile
-import time
-import traceback
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -29,10 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # forbids, so the bytecode cache stays in this process.
 sys.dont_write_bytecode = True
 import snapshot  # noqa: E402 (must follow the dont_write_bytecode assignment)
-
-
-class Skip(Exception):
-    """A test whose source is missing; the runner prints its SKIP line."""
+from test_runner import run_suite  # noqa: E402
 
 
 @contextlib.contextmanager
@@ -319,6 +314,18 @@ def test_diff_equal_snapshots_notes_no_change():
 
 # -- auto-detection via the llama-swap API ----------------------------------
 
+def test_http_get_json_rejects_unsafe_url_schemes():
+    """A user-supplied API base cannot make urllib open a local file."""
+    for url in ("file:///tmp/models.json", "ftp://example.test/models.json",
+                "http:///models.json"):
+        try:
+            snapshot.http_get_json(url)
+        except ValueError as e:
+            assert "http or https" in str(e), (url, e)
+        else:
+            raise AssertionError("unsafe URL was opened: %s" % url)
+
+
 def test_loaded_model_ids_picks_only_loaded():
     data = [
         {"id": "A", "status": {"value": "loaded"}},
@@ -454,36 +461,4 @@ def test_main_dispatches_snapshot_subcommand():
 
 
 if __name__ == "__main__":
-    names = [n for n in list(globals())
-             if n.startswith("test_") and callable(globals()[n])]
-    width = max(len(n) for n in names)
-    failed = []
-    skipped = 0
-    total_time = 0.0
-    for name in names:
-        t0 = time.perf_counter()
-        try:
-            globals()[name]()
-        except Skip as why:
-            elapsed = time.perf_counter() - t0
-            total_time += elapsed
-            skipped += 1
-            print("%-*s: %-4s %5.2fs  (%s)" % (width, name, "SKIP", elapsed, why))
-        except Exception as exc:
-            elapsed = time.perf_counter() - t0
-            total_time += elapsed
-            failed.append(name)
-            traceback.print_exc()
-            print("%-*s: %-4s %5.2fs  (%s: %s)"
-                  % (width, name, "FAIL", elapsed, type(exc).__name__, exc))
-        else:
-            elapsed = time.perf_counter() - t0
-            total_time += elapsed
-            print("%-*s: %-4s %5.2fs" % (width, name, "OK", elapsed))
-    if failed:
-        print("FAIL (%d of %d tests): %s  %5.2fs" % (len(failed), len(names),
-                                                      ", ".join(failed), total_time))
-        raise SystemExit(1)
-    print("OK  (%d tests%s)  %5.2fs" % (len(names),
-                                        "" if not skipped else ", %d skipped" % skipped,
-                                        total_time))
+    run_suite(globals())

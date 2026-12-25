@@ -35,6 +35,7 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 from typing import TypedDict
+from urllib.parse import urlsplit
 
 import llama_lens
 
@@ -83,9 +84,18 @@ class DetectError(Exception):
 
 
 def http_get_json(url: str, timeout: int = 5):
-    """GET a URL and parse its JSON body (stdlib urllib, no third-party dep)."""
-    req = urllib.request.Request(url, headers={"Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    """GET an HTTP(S) URL and parse its JSON body.
+
+    The API override is user input, so do not let urllib open ``file:`` or a
+    custom scheme while resolving a model id.  Keeping the scheme check here
+    protects every caller, including direct uses of this helper.
+    """
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise ValueError("API URL must use http or https and name a host")
+    req = urllib.request.Request(  # noqa: S310 - scheme validated above
+        url, headers={"Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
         return json.loads(resp.read().decode())
 
 
@@ -298,20 +308,25 @@ def _snapshot_lines(model: str) -> list:
     return lines
 
 
+def _list_all_snapshots():
+    """Print every model's saved snapshots, or the empty-state message."""
+    models = (sorted(p.name for p in SNAPSHOTS_DIR.iterdir() if p.is_dir())
+              if SNAPSHOTS_DIR.is_dir() else [])
+    if not models:
+        print("no snapshots")
+        return
+    for model in models:
+        print(model)
+        for line in _snapshot_lines(model):
+            print("  " + line)
+
+
 def cmd_list(args) -> int:
     """List saved snapshots. --all lists every model's snapshots; otherwise
     the given MODEL_ID, or - when omitted - the loaded model detected from
     llama-swap's API."""
     if args.all:
-        models = (sorted(p.name for p in SNAPSHOTS_DIR.iterdir() if p.is_dir())
-                  if SNAPSHOTS_DIR.is_dir() else [])
-        if not models:
-            print("no snapshots")
-            return 0
-        for m in models:
-            print(m)
-            for ln in _snapshot_lines(m):
-                print("  " + ln)
+        _list_all_snapshots()
         return 0
     try:
         model = _resolve_model(args)

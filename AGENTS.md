@@ -17,6 +17,7 @@ on its own.
 | `test_llama_lens.py` | offline tests (no network, GPU, root, or gguf-py) |
 | `snapshot.py` | the `snapshot` subcommand: save/diff frames across reloads (writes, HTTP, snapshots) |
 | `test_snapshot.py` | offline tests for snapshot (no network, renderer stubbed) |
+| `test_runner.py` | the shared plain-assert runner used by both test suites |
 | `check.py` | the one check command: suite, compile, lint, render, goldens |
 | `ruff.toml` | lint rules: the small set the code complies with + house-style ignores |
 | `pyproject.toml` | quality config: ruff, mypy, basedpyright, pytest |

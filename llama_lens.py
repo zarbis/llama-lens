@@ -850,6 +850,26 @@ def _read_fit_block(f, pos):
     return rows, unread, pos
 
 
+def _plain_message(raw, last_ts):
+    """Return ``(message, timestamp)`` for one plain-text log record.
+
+    A plain-text line joins the parse only after ANSI codes are stripped and
+    its ``<timestamp> <level> <msg>`` shape is recognized.  A decreasing
+    timestamp is an echoed record, not a new run; invalid or echoed lines leave
+    the previous timestamp unchanged.  The message prefix is removed only
+    after that shape check so quoted log lines cannot open a new pass.
+    """
+    text = _strip_ansi(raw.decode("utf-8", "replace"))
+    ts_match = re.match(r"^(\d+)\.(\d+)\.(\d+)\.(\d+) [A-Z] ", text)
+    if not ts_match:
+        return None, last_ts
+    ts = tuple(int(g) for g in ts_match.groups())
+    if last_ts is not None and ts < last_ts:
+        return None, last_ts
+    msg = re.sub(r"^\S+ \S+ ", "", text.rstrip("\n"))
+    return msg, ts
+
+
 def iter_records(path: str):
     """Yield (record, byte offset just past its line) for every line.
 
@@ -888,31 +908,9 @@ def iter_records(path: str):
                     continue
                 yield d, pos
             else:
-                # Strip the ANSI codes a colored log carries BEFORE testing
-                # any shape: a colored line starts with its timestamp's
-                # \x1b[34m prefix, so the `<timestamp> <level> ` shape only
-                # exists once the escapes are gone. A color-free line is
-                # unchanged, so this decodes once per line, as it did before.
-                text = _strip_ansi(raw.decode("utf-8", "replace"))
-                # A plain-text record is `<timestamp> <level> <msg>`. A prompt
-                # echo carries a copy of an earlier log line - often prefixed
-                # by `NNNN:` or a separator - and stripping any two tokens
-                # makes such a copy read as a record, so require the
-                # timestamp+level shape. A copy that carries it in full is
-                # caught next: an echo restates a timestamp of 0.00 while the
-                # real log has run on for minutes, and a plain-text log is one
-                # run (llama.cpp opens --log-file with fopen(path, "w")), so a
-                # decreasing timestamp is an echo, never a restart.
-                ts_match = re.match(r"^(\d+)\.(\d+)\.(\d+)\.(\d+) [A-Z] ", text)
-                if not ts_match:
+                msg, last_ts = _plain_message(raw, last_ts)
+                if msg is None:
                     continue
-                ts = tuple(int(g) for g in ts_match.groups())
-                if last_ts is not None and ts < last_ts:
-                    continue
-                last_ts = ts
-                # the `<timestamp> <level> ` strip is last: the patterns are
-                # anchored at the source name, not the line's start.
-                msg = re.sub(r"^\S+ \S+ ", "", text.rstrip("\n"))
                 if (msg.strip() == "fit memory breakdown:"
                         or re.match(r"^common_memory_breakdown_print: \| memory breakdown", msg)):
                     rows, unread, pos = _read_fit_block(f, pos)
@@ -1701,6 +1699,25 @@ def _add_lora(files, spelling, seen, lora):
         _add_file(lora, p, spelling, seen)
 
 
+def _add_model_group(files, spelling, groups):
+    """Append a model's shards to the first group, creating it if needed."""
+    pairs = [(p, spelling) for p, _n in files]
+    if groups:
+        groups[0][1].extend(pairs)
+    else:
+        head = _stat_key(files[0][0])
+        if head is not None:
+            groups.append((head, pairs))
+
+
+def _add_named_group(files, spelling, groups):
+    """Add a non-model group unless its head is already present."""
+    head = _stat_key(files[0][0])
+    if head is None or head in {g[0] for g in groups}:
+        return
+    groups.append((head, [(p, spelling) for p, _n in files]))
+
+
 def _bucket_entry(raw, spelling, kind, groups, seen, missing, projector, lora):
     """Add one named entry to its bucket; returns the projector-from-log flag."""
     if not os.path.isfile(raw):
@@ -1716,13 +1733,7 @@ def _bucket_entry(raw, spelling, kind, groups, seen, missing, projector, lora):
         # counts, so it joins the model's group and its block. Opening it as
         # another group would read the model's own PLE tensor as a second
         # model with its own total.
-        pairs = [(p, spelling) for p, _n in files]
-        if groups:
-            groups[0][1].extend(pairs)
-        else:
-            head = _stat_key(files[0][0])
-            if head is not None:
-                groups.append((head, pairs))
+        _add_model_group(files, spelling, groups)
         return None
     # Only `mmproj` in a basename is a fact about which GGUF a file is, and
     # a multimodal record states the same thing: either way its tensors
@@ -1732,10 +1743,7 @@ def _bucket_entry(raw, spelling, kind, groups, seen, missing, projector, lora):
     if kind == "lora":
         _add_lora(files, spelling, seen, lora)
         return None
-    head = _stat_key(files[0][0])
-    if head is None or head in {g[0] for g in groups}:
-        return None
-    groups.append((head, [(p, spelling) for p, _n in files]))
+    _add_named_group(files, spelling, groups)
     return None
 
 
@@ -2133,6 +2141,43 @@ def _fit_figures(whole: dict) -> tuple:
             int((whole["fit"] or {}).get("unparsed_rows") or 0))
 
 
+def _kv_row_from_records(rec, pend, labels, disk, indexer):
+    """Build one KV row from the records preceding its ``size =`` record."""
+    stated = sum(m for _l, m in pend) + disk
+    if stated:
+        dev = sum(m for l, m in pend if place_of(l) == "device")
+        host = sum(m for l, m in pend if place_of(l) == "host")
+        place = None          # the records already split the bytes
+    else:
+        place = place_of_labels(labels)
+        dev = _place(rec["size"], place, "device") or 0.0
+        host = _place(rec["size"], place, "host") or 0.0
+    return {**rec, "dev": dev, "host": host, "disk": disk,
+            "bytes": stated or rec["size"], "place": place,
+            "indexer": indexer}
+
+
+def _kv_context_rows(events):
+    """Fold one context's ordered KV events, flushing at each size record."""
+    rows = []
+    pend, labels, disk, indexer = [], [], 0.0, False
+    for e in events:
+        kind = e[0]
+        if kind == "buf":
+            pend.append((e[2], e[3]))
+            labels.append(e[2])
+        elif kind == "mmap":
+            disk += e[2]
+        elif kind == "dev":
+            labels.append(e[2])
+        elif kind == "idx":
+            indexer = True
+        else:
+            rows.append(_kv_row_from_records(e[2], pend, labels, disk, indexer))
+            pend, labels, disk, indexer = [], [], 0.0, False
+    return rows
+
+
 def _kv_instances(chosen: dict) -> list:
     """The pass' KV cache instances, as row-ready figures.
 
@@ -2154,34 +2199,8 @@ def _kv_instances(chosen: dict) -> list:
     for e in chosen.get("kv_seq") or []:
         by_ctx.setdefault(e[1], []).append(e)
     rows = []
-    for _ctx in sorted(by_ctx):
-        pend, labels, disk, indexer = [], [], 0.0, False
-        for e in by_ctx[_ctx]:
-            kind = e[0]
-            if kind == "buf":
-                pend.append((e[2], e[3]))
-                labels.append(e[2])
-            elif kind == "mmap":
-                disk += e[2]
-            elif kind == "dev":
-                labels.append(e[2])
-            elif kind == "idx":
-                indexer = True
-            else:
-                rec = e[2]
-                stated = sum(m for _l, m in pend) + disk
-                if stated:
-                    dev = sum(m for l, m in pend if place_of(l) == "device")
-                    host = sum(m for l, m in pend if place_of(l) == "host")
-                    place = None          # the records already split the bytes
-                else:
-                    place = place_of_labels(labels)
-                    dev = _place(rec["size"], place, "device") or 0.0
-                    host = _place(rec["size"], place, "host") or 0.0
-                rows.append({**rec, "dev": dev, "host": host, "disk": disk,
-                             "bytes": stated or rec["size"], "place": place,
-                             "indexer": indexer})
-                pend, labels, disk, indexer = [], [], 0.0, False
+    for ctx in sorted(by_ctx):
+        rows.extend(_kv_context_rows(by_ctx[ctx]))
     return rows
 
 
@@ -2282,6 +2301,18 @@ def _nextn_facts(chosen):
     return nextn_mib, nextn_place
 
 
+def _pass_at(passes, index):
+    """Return one load pass, or an empty pass when the index is unavailable."""
+    return passes[index] if index < len(passes) else {}
+
+
+def _draft_buffers(chosen, draft_files, placement_pass, chosen_pass):
+    """Return draft buffer records only for a distinct second-model load."""
+    if not draft_files or placement_pass == chosen_pass:
+        return []
+    return list(chosen.get("buffers", {}).items())
+
+
 def gather_facts(L, resolved: Resolved, headers: Headers) -> Facts:
     """Gather the table's facts from the passes and the GGUF headers.
 
@@ -2301,9 +2332,8 @@ def gather_facts(L, resolved: Resolved, headers: Headers) -> Facts:
     whole = L["log_facts"]
     gguf_tensors, gguf_fields = headers.model, headers.fields
     passes = L["load_passes"]
-    chosen = passes[L["chosen_pass"]] if L["chosen_pass"] < len(passes) else {}
-    placed = (passes[L["placement_pass"]]
-              if L["placement_pass"] < len(passes) else {})
+    chosen = _pass_at(passes, L["chosen_pass"])
+    placed = _pass_at(passes, L["placement_pass"])
 
     # ---- tensor placement, from the pass that loaded the model ---------------
     categories = _tensor_categories(gguf_tensors, placed, gguf_fields)
@@ -2318,8 +2348,8 @@ def gather_facts(L, resolved: Resolved, headers: Headers) -> Facts:
     # When two real loads exist, the chosen pass is the second model's own
     # load; the placement pass is the first model's. A single-pass run cannot
     # attribute its buffer totals to the second GGUF, so it keeps no draft_buf.
-    draft_buf = (list(chosen.get("buffers", {}).items())
-                 if draft_files and L["placement_pass"] != L["chosen_pass"] else [])
+    draft_buf = _draft_buffers(chosen, draft_files,
+                               L["placement_pass"], L["chosen_pass"])
     nextn_mib, nextn_place = _nextn_facts(chosen)
 
     return {
@@ -2555,9 +2585,8 @@ def build_header(L, resolved: Resolved, headers: Headers):
     """
     whole = L["log_facts"]
     passes = L["load_passes"]
-    chosen = passes[L["chosen_pass"]] if L["chosen_pass"] < len(passes) else {}
-    placed = (passes[L["placement_pass"]]
-              if L["placement_pass"] < len(passes) else {})
+    chosen = _pass_at(passes, L["chosen_pass"])
+    placed = _pass_at(passes, L["placement_pass"])
     gibs = lambda b: _fmt(_div(b, GIB))
     model_files, draft_files = resolved.model, resolved.draft
     out = [_model_line(whole, headers, model_files)]

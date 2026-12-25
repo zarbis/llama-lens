@@ -54,7 +54,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MONITOR_DEFAULT = os.environ.get("MONITOR_DIR") or HERE
 
 SUITES = ("test_llama_lens.py", "test_snapshot.py")
-MODULES = ("llama_lens.py",
+MODULES = ("llama_lens.py", "test_runner.py",
            "test_llama_lens.py", "check.py", "snapshot.py", "test_snapshot.py")
 BUDGET = "llama_lens.py"
 INPUT_MARKS = ("Log:", "          parsed ")  # the frame's own input fingerprint
