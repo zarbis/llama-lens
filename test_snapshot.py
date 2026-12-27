@@ -14,11 +14,13 @@ Run:  python3 test_snapshot.py
 
 import argparse
 import contextlib
+import http.client
 import io
 import json
 import os
 import sys
 import tempfile
+import urllib.request
 from pathlib import Path
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -324,6 +326,24 @@ def test_http_get_json_rejects_unsafe_url_schemes():
             assert "http or https" in str(e), (url, e)
         else:
             raise AssertionError("unsafe URL was opened: %s" % url)
+
+
+def test_http_get_json_rejects_unsafe_redirects():
+    """A redirect cannot leave http(s): urllib's default handler would follow
+    an ftp: hop, so the handler re-checks each redirected URL."""
+    handler = snapshot._SafeRedirect()
+    req = urllib.request.Request("http://example.test/v1/models")
+    fp, headers = io.BytesIO(b""), http.client.HTTPMessage()
+    try:
+        handler.redirect_request(req, fp, 302, "Found", headers,
+                                 "ftp://example.test/x")
+    except ValueError as e:
+        assert "http or https" in str(e)
+    else:
+        raise AssertionError("ftp redirect was followed")
+    kept = handler.redirect_request(req, fp, 302, "Found", headers,
+                                    "https://example.test/v1/models")
+    assert kept is not None and kept.full_url == "https://example.test/v1/models"
 
 
 def test_loaded_model_ids_picks_only_loaded():

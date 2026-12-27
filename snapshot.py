@@ -83,19 +83,36 @@ class DetectError(Exception):
     several models loaded)."""
 
 
+def _http_url_ok(url: str) -> bool:
+    """True when the URL names a host and uses http or https."""
+    parts = urlsplit(url)
+    return parts.scheme in ("http", "https") and bool(parts.hostname)
+
+
+class _SafeRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib's default handler follows a redirect to any scheme it can open -
+    ``ftp:`` included - so a scheme-checked initial URL alone does not make the
+    whole request http(s)-only.  Re-check every hop instead."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _http_url_ok(newurl):
+            raise ValueError("redirected URL must use http or https and name a host")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def http_get_json(url: str, timeout: int = 5):
     """GET an HTTP(S) URL and parse its JSON body.
 
     The API override is user input, so do not let urllib open ``file:`` or a
-    custom scheme while resolving a model id.  Keeping the scheme check here
-    protects every caller, including direct uses of this helper.
+    custom scheme while resolving a model id: the initial URL is checked here,
+    and redirects are re-checked hop by hop.  Keeping the checks here protects
+    every caller, including direct uses of this helper.
     """
-    parts = urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.hostname:
+    if not _http_url_ok(url):
         raise ValueError("API URL must use http or https and name a host")
-    req = urllib.request.Request(  # noqa: S310 - scheme validated above
-        url, headers={"Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    opener = urllib.request.build_opener(_SafeRedirect())
+    with opener.open(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode())
 
 
